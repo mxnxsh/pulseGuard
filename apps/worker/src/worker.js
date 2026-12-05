@@ -6,8 +6,21 @@ const logger = require('../../api/src/utils/logger');
 const { connectDB, disconnectDB } = require('../../api/src/db');
 const { disconnectRedis, connectionOptions } = require('../../api/src/redis');
 const { processCheckJob } = require('./processors/checkProcessor');
+const { processFlowJob } = require('./processors/flowProcessor');
 const { startScheduler } = require('./scheduler');
 const { startNotificationDispatcher } = require('./notificationDispatcher');
+
+/**
+ * Router: BullMQ delivers both monitor-check and flow-run jobs via the same
+ * queue. Dispatch by job.name (set by enqueueCheck) so both share concurrency
+ * and retry policy.
+ */
+async function processJob(job) {
+  if (job.name === 'flow' || job.data?.kind === 'flow') {
+    return processFlowJob(job);
+  }
+  return processCheckJob(job);
+}
 
 async function start() {
   if (!env.QUEUE_ENABLED) {
@@ -23,7 +36,7 @@ async function start() {
     process.exit(1);
   }
 
-  const worker = new Worker(env.CHECK_QUEUE_NAME, processCheckJob, {
+  const worker = new Worker(env.CHECK_QUEUE_NAME, processJob, {
     connection: connectionOptions,
     concurrency: env.WORKER_CONCURRENCY,
   });

@@ -20,7 +20,8 @@ const { enqueueCheck } = require('../../queues/checkQueue');
  * @returns {Promise<{ claimed: number, checkIds: string[] }>}
  */
 async function claimAndEnqueueDue(limit = env.SCHEDULER_BATCH_SIZE) {
-  const claimed = await withTransaction(async (conn) => {
+  // Monitors.
+  const claimedMonitors = await withTransaction(async (conn) => {
     const [rows] = await conn.query(
       `SELECT id, organization_id, interval_seconds
        FROM monitors
@@ -30,40 +31,69 @@ async function claimAndEnqueueDue(limit = env.SCHEDULER_BATCH_SIZE) {
        FOR UPDATE SKIP LOCKED`,
       [limit]
     );
-
     if (rows.length === 0) return [];
-
-    // Advance next_run_at in one bulk update so this transaction is short.
     const ids = rows.map((r) => r.id);
-    // Build a CASE statement to advance by each row's own interval_seconds.
     const cases = rows
       .map((r) => `WHEN ${r.id} THEN DATE_ADD(UTC_TIMESTAMP(3), INTERVAL ${r.interval_seconds} SECOND)`)
       .join(' ');
     const placeholders = ids.map(() => '?').join(',');
     await conn.query(
-      `UPDATE monitors
-       SET next_run_at = CASE id ${cases} END
-       WHERE id IN (${placeholders})`,
+      `UPDATE monitors SET next_run_at = CASE id ${cases} END WHERE id IN (${placeholders})`,
       ids
     );
-
     return rows;
   });
 
-  // Enqueue outside the transaction so a slow queue doesn't hold row locks.
+  // Phase 17 — flows share the same scheduling state machine.
+  const claimedFlows = await withTransaction(async (conn) => {
+    const [rows] = await conn.query(
+      `SELECT id, organization_id, interval_seconds
+       FROM flows
+       WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= UTC_TIMESTAMP(3)
+       ORDER BY next_run_at
+       LIMIT ?
+       FOR UPDATE SKIP LOCKED`,
+      [limit]
+    );
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const cases = rows
+      .map((r) => `WHEN ${r.id} THEN DATE_ADD(UTC_TIMESTAMP(3), INTERVAL ${r.interval_seconds} SECOND)`)
+      .join(' ');
+    const placeholders = ids.map(() => '?').join(',');
+    await conn.query(
+      `UPDATE flows SET next_run_at = CASE id ${cases} END WHERE id IN (${placeholders})`,
+      ids
+    );
+    return rows;
+  });
+
   const checkIds = [];
-  for (const monitor of claimed) {
+  for (const monitor of claimedMonitors) {
     const { checkId, enqueued } = await enqueueCheck({
       monitorId: monitor.id,
       organizationId: monitor.organization_id,
     });
     if (enqueued) checkIds.push(checkId);
   }
-
-  if (claimed.length > 0) {
-    logger.info('Scheduler tick', { claimed: claimed.length, enqueued: checkIds.length });
+  for (const flow of claimedFlows) {
+    const { checkId, enqueued } = await enqueueCheck({
+      kind: 'flow',
+      flowId: flow.id,
+      organizationId: flow.organization_id,
+    });
+    if (enqueued) checkIds.push(checkId);
   }
-  return { claimed: claimed.length, checkIds };
+
+  const totalClaimed = claimedMonitors.length + claimedFlows.length;
+  if (totalClaimed > 0) {
+    logger.info('Scheduler tick', {
+      monitors: claimedMonitors.length,
+      flows: claimedFlows.length,
+      enqueued: checkIds.length,
+    });
+  }
+  return { claimed: totalClaimed, checkIds };
 }
 
 module.exports = { claimAndEnqueueDue };

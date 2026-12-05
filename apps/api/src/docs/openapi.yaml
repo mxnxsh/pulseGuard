@@ -23,6 +23,7 @@ tags:
   - name: Imports
   - name: Exports
   - name: MaintenanceWindows
+  - name: Flows
   - name: Health
 
 paths:
@@ -646,6 +647,116 @@ paths:
       summary: Delete a maintenance window (engineer+).
       security: [{ bearerAuth: [] }]
       responses: { '204': { description: Deleted. } }
+
+  # ---------------------------------------------------------------------------
+  # Phase 17 — Flows & Pre-Request Scripting.
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/projects/{projectId}/flows:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Flows]
+      summary: List flows in a project.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Paginated flows. } }
+    post:
+      tags: [Flows]
+      summary: Create a flow (engineer+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                intervalSeconds: { type: integer }
+                timeoutMs: { type: integer }
+                steps:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      method: { type: string, enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS] }
+                      url: { type: string, description: 'May embed ${{ secrets.X }}, ${{ steps.<ref>.<var> }}, ${{ vars.<name> }}.' }
+                      requestHeaders: { type: object, additionalProperties: { type: string } }
+                      requestBody: { type: string, nullable: true }
+                      expectedStatusMin: { type: integer }
+                      expectedStatusMax: { type: integer }
+                      preScript:
+                        type: string
+                        nullable: true
+                        description: Sandboxed JS. Available API&#58; vars / secrets / crypto / uid / time / request.
+                      extractVars:
+                        type: object
+                        additionalProperties:
+                          type: object
+                          properties:
+                            source: { type: string, enum: [body, header] }
+                            path: { type: string }
+                            tainted: { type: boolean }
+                      assertions:
+                        type: array
+                        items: { $ref: '#/components/schemas/Assertion' }
+              required: [name, steps]
+      responses: { '201': { description: Created. } }
+
+  /organizations/{orgId}/projects/{projectId}/flows/{flowId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - name: flowId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Flows]
+      summary: Get a flow with its steps + assertions.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Flow. } }
+    patch:
+      tags: [Flows]
+      summary: Update flow (engineer+). Passing `steps` replaces all steps wholesale.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Updated. } }
+    delete:
+      tags: [Flows]
+      summary: Delete a flow (engineer+, 204).
+      security: [{ bearerAuth: [] }]
+      responses: { '204': { description: Deleted. } }
+
+  /organizations/{orgId}/projects/{projectId}/flows/{flowId}/run:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - name: flowId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Flows]
+      summary: Enqueue an on-demand flow run (engineer+).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202': { description: Enqueued. }
+        '200': { description: Queue disabled; nothing enqueued. }
+
+  /organizations/{orgId}/projects/{projectId}/flows/{flowId}/checks:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+      - name: flowId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Flows]
+      summary: List recent runs with per-step results.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Paginated run history. } }
 
 components:
   securitySchemes:

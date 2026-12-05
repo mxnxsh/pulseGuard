@@ -6,6 +6,7 @@ const { validateBody } = require('../../middleware/validate');
 const { requireOrgRole } = require('../authz/authz');
 const controller = require('./projects.controller');
 const monitorRoutes = require('../monitors/monitors.routes');
+const flowRoutes = require('../flows/flows.routes');
 const importRoutes = require('../imports/imports.routes');
 const exportRoutes = require('../exports/exports.routes');
 const { createProjectSchema, updateProjectSchema } = require('./projects.validation');
@@ -34,6 +35,9 @@ router.patch(
 
 // Nested monitors: project scope is validated inside the monitors service.
 router.use('/:projectId/monitors', monitorRoutes);
+
+// Flows (Phase 17): multi-step monitored sequences with sandboxed scripts.
+router.use('/:projectId/flows', flowRoutes);
 
 // Bulk import (cURL / OpenAPI / Postman).
 router.use('/:projectId/imports', importRoutes);

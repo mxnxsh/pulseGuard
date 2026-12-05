@@ -259,6 +259,80 @@ During an active window:
 
 Both require authentication and return `Content-Disposition: attachment`.
 
+### Flows (Phase 17)
+
+A **flow** is a multi-step monitored sequence (e.g. login → extract token →
+protected call). Each step owns a method / URL / headers / body / optional
+pre-request script / extract rules / assertions. Values extracted from one
+step feed later steps via templates.
+
+Endpoints (`/organizations/:orgId/projects/:projectId/flows`):
+
+- `GET` — list flows (members; paginated; `?status=` filter).
+- `POST` — create (engineer+). Body: `{ name, intervalSeconds, timeoutMs, steps[] }`
+  where each step is `{ name, method, url, requestHeaders?, requestBody?,
+  expectedStatusMin, expectedStatusMax, preScript?, extractVars?, assertions? }`.
+- `GET /:flowId` — flow with its ordered steps + each step's assertions.
+- `PATCH /:flowId` — update (engineer+). Passing `steps` replaces all steps
+  wholesale (step identities are not exposed; wholesale replace stays cheap
+  with the 25-step cap).
+- `POST /:flowId/pause` / `resume` / `run` — engineer+. `run` enqueues an
+  on-demand flow run (shares the monitor check queue, routed by job name).
+- `DELETE /:flowId` — engineer+, 204.
+- `GET /:flowId/checks` — paginated run history with per-step result details.
+
+**Templates** usable in URLs / headers / bodies:
+- `${{ secrets.NAME }}` — resolved from the Phase 15 secrets vault.
+- `${{ steps.<nameOrOrder>.<var> }}` — from a previous step's extraction.
+- `${{ vars.<name> }}` — from vars set by a pre-request script.
+
+**Variable extraction** (`extractVars` on a step):
+```json
+{
+  "token": { "source": "body", "path": "$.data.token" },
+  "traceId": { "source": "header", "path": "x-trace-id", "tainted": false }
+}
+```
+JSON path supports dotted + `[N]` array indexes. Header lookups are
+case-insensitive. Setting `tainted: true` marks the extracted value as a
+secret for taint tracking.
+
+**Pre-request scripts** run in a sandbox with these layered defenses:
+- Fresh V8 context exposes only `JSON / Math / Date / Error / Promise`,
+  `console` (captured), `vars`, `secrets`, `crypto`, `uid`, `time`, `request`.
+- No `require`, `process`, `global`, `Buffer`, `fetch`, `XMLHttpRequest`,
+  `setTimeout`.
+- Node `worker_threads` with
+  `resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8,
+  codeRangeSizeMb: 16 }` — bad scripts crash only their own worker.
+- 5s wall-clock enforced by parent `worker.terminate()` and
+  `vm.runInContext({ timeout })` inside.
+
+Script API surface:
+- `vars.get(name)` / `vars.set(name, value)` / `vars.has(name)`
+- `secrets.get("NAME")` — read by exact name; no listing; usage taints the
+  var-write origin.
+- `crypto.hmacSha256(key, data)` / `hmacSha512` / `sha256` / `sha512`
+- `crypto.jws.sign(payload, { alg, key, kid?, typ? })` — HS256/384/512,
+  RS256/384/512, ES256.
+- `crypto.jwe.encrypt(payload, { alg, enc, publicKey, kid? })` — alg ∈
+  `RSA-OAEP | RSA-OAEP-256`, enc = `A256GCM`.
+- `crypto.base64Encode / base64UrlEncode / base64Decode / randomBytes(n)`
+- `uid.ulid()`, `uid.uuid()`, `uid.idempotencyKey("name")` (stable per flow run)
+- `time.now()`, `time.iso()`, `time.epochSeconds()`
+- `request.method / url / headers / body` — mutable before send.
+
+**Taint tracking**: a `secrets.get` call tags every `vars.set` in that script
+with the current request's origin host. Later steps whose URL host differs
+AND whose payload embeds `${{ vars.<name> }}` for a tainted var are refused
+with an `error` status before the request fires. This prevents a hostile
+script from exfiltrating a secret via a cross-origin call.
+
+**Flow incidents** use the same 3-fail / 2-recover threshold model as
+monitors but with a `flow:{id}:down` dedupe key. Maintenance windows apply:
+a monitor- or project-scoped window suppresses flow incident creation in
+scope.
+
 ## Alerts & notifications
 
 When `NOTIFICATIONS_ENABLED=true`, incident state changes (open / resolve)

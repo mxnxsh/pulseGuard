@@ -332,4 +332,135 @@ async function getInOrg(organizationId, incidentPublicId) {
   };
 }
 
-module.exports = { evaluateAfterCheck, listInOrg, getInOrg };
+/**
+ * Phase 17 — incident lifecycle for flows.
+ *
+ * Flow incidents follow the same threshold model as monitors: open after
+ * INCIDENT_FAILURE_THRESHOLD consecutive failing runs, resolve after
+ * INCIDENT_RECOVERY_THRESHOLD consecutive successes. Dedupe key is
+ * `flow:{id}:down` (vs `monitor:{id}:down`) so monitor-level and flow-level
+ * incidents are independent.
+ *
+ * Maintenance window suppression also applies: an org- or project-scope
+ * window suppresses flow-level incidents in that scope.
+ */
+async function evaluateAfterFlowCheck({ flowId, organizationId }) {
+  const failureN = env.INCIDENT_FAILURE_THRESHOLD;
+  const successM = env.INCIDENT_RECOVERY_THRESHOLD;
+  const windowSize = Math.max(failureN, successM);
+
+  const result = await withTransaction(async (conn) => {
+    const [flowRows] = await conn.query(
+      `SELECT id, organization_id, project_id, name FROM flows WHERE id = ? FOR UPDATE`,
+      [flowId]
+    );
+    const flow = flowRows[0];
+    if (!flow) return { action: 'none' };
+
+    const [resultRows] = await conn.query(
+      `SELECT status FROM flow_check_results
+       WHERE flow_id = ? ORDER BY id DESC LIMIT ?`,
+      [flowId, windowSize]
+    );
+    const latestStatus = resultRows[0]?.status;
+    if (!latestStatus) return { action: 'none' };
+
+    const [openRows] = await conn.query(
+      `SELECT * FROM incidents
+       WHERE organization_id = ? AND dedupe_key = ? AND status <> 'resolved' LIMIT 1`,
+      [organizationId, `flow:${flowId}:down`]
+    );
+    const openIncident = openRows[0];
+
+    if (latestStatus !== 'success') {
+      const lastN = resultRows.slice(0, failureN).map((r) => r.status);
+      const allFailing = lastN.length >= failureN && lastN.every((s) => s !== 'success');
+
+      if (openIncident) {
+        await conn.query(
+          `UPDATE incidents
+           SET occurrence_count = occurrence_count + 1,
+               last_triggered_at = UTC_TIMESTAMP(3)
+           WHERE id = ?`,
+          [openIncident.id]
+        );
+        return { action: 'incremented', incidentId: openIncident.id };
+      }
+      if (!allFailing) return { action: 'none' };
+
+      // Maintenance window check (same as monitors).
+      const suppressed = await isMonitorSuppressed(
+        { organizationId, projectId: flow.project_id, monitorId: null },
+        conn
+      );
+      if (suppressed) {
+        logger.info('Flow incident open suppressed by maintenance window', {
+          organizationId,
+          flowId,
+        });
+        return { action: 'none' };
+      }
+
+      const publicId = generatePublicId();
+      const title = `${flow.name} flow is failing`;
+      const [insert] = await conn.query(
+        `INSERT INTO incidents
+           (public_id, organization_id, project_id, monitor_id, flow_id, dedupe_key,
+            title, severity, status, started_at, last_triggered_at, occurrence_count)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, 'high', 'open', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), ?)`,
+        [publicId, organizationId, flow.project_id, flowId, `flow:${flowId}:down`, title, failureN]
+      );
+      await recordEvent(conn, {
+        incidentId: insert.insertId,
+        organizationId,
+        eventType: 'incident_opened',
+        toStatus: 'open',
+        message: `Flow failed ${failureN} consecutive runs`,
+      });
+      logger.warn('Flow incident opened', { flowId, incidentId: insert.insertId, publicId });
+      return { action: 'opened', incidentId: insert.insertId };
+    }
+
+    // Recovery path.
+    if (!openIncident) return { action: 'none' };
+    const lastM = resultRows.slice(0, successM).map((r) => r.status);
+    const allRecovered = lastM.length >= successM && lastM.every((s) => s === 'success');
+    if (!allRecovered) return { action: 'none' };
+
+    await conn.query(
+      `UPDATE incidents
+       SET status = 'resolved', resolved_at = UTC_TIMESTAMP(3),
+           dedupe_key = ?
+       WHERE id = ?`,
+      [`flow:${flowId}:down:r${Date.now()}`, openIncident.id]
+    );
+    await recordEvent(conn, {
+      incidentId: openIncident.id,
+      organizationId,
+      eventType: 'incident_resolved',
+      fromStatus: openIncident.status,
+      toStatus: 'resolved',
+      message: `Flow recovered after ${successM} consecutive successes`,
+    });
+    logger.info('Flow incident resolved', { flowId, incidentId: openIncident.id });
+    return { action: 'resolved', incidentId: openIncident.id };
+  });
+
+  if (result.action === 'opened' || result.action === 'resolved') {
+    try {
+      await enqueueForIncident({
+        incidentId: result.incidentId,
+        organizationId,
+        eventType: result.action === 'opened' ? 'incident_opened' : 'incident_resolved',
+      });
+    } catch (error) {
+      logger.error('Flow notification enqueue failed', {
+        incidentId: result.incidentId,
+        message: error.message,
+      });
+    }
+  }
+  return result;
+}
+
+module.exports = { evaluateAfterCheck, evaluateAfterFlowCheck, listInOrg, getInOrg };

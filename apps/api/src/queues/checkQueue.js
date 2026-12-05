@@ -32,23 +32,27 @@ function getCheckQueue() {
 }
 
 /**
- * Enqueues a check for a monitor. Generates a check_id used as the BullMQ jobId
- * (idempotency) and persisted with the result. No-ops when the queue is disabled.
- * @param {{ monitorId: number, organizationId: number }} params
- * @returns {Promise<{ checkId: string, enqueued: boolean }>}
+ * Enqueues a check job. Generates a check_id used as the BullMQ jobId
+ * (idempotency) and persisted with the result. No-ops when the queue is
+ * disabled.
+ *
+ * Supports two kinds:
+ *   - Monitor check: `{ monitorId, organizationId }` — default when `kind`
+ *     is absent.
+ *   - Flow run (Phase 17): `{ kind: 'flow', flowId, organizationId }`.
+ *
+ * The worker's `processCheckJob` branches on `kind` so both share the same
+ * queue, concurrency pool, and retry policy.
  */
-async function enqueueCheck({ monitorId, organizationId }) {
+async function enqueueCheck(payload) {
   const checkId = generatePublicId();
   const q = getCheckQueue();
   if (!q) {
-    logger.debug('Queue disabled; skipping enqueue', { monitorId });
+    logger.debug('Queue disabled; skipping enqueue', { payload });
     return { checkId, enqueued: false };
   }
-  await q.add(
-    'check',
-    { monitorId, organizationId, checkId },
-    { jobId: checkId }
-  );
+  const jobName = payload.kind === 'flow' ? 'flow' : 'check';
+  await q.add(jobName, { ...payload, checkId }, { jobId: checkId });
   return { checkId, enqueued: true };
 }
 
