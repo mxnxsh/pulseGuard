@@ -23,6 +23,11 @@ function shapeResult(row) {
     httpStatus: row.http_status,
     latencyMs: row.latency_ms,
     errorCode: row.error_code,
+    responseHeaders: row.response_headers ?? null,
+    responseBodyPreview: row.response_body_preview ?? null,
+    responseSizeBytes: row.response_size_bytes ?? null,
+    certExpiresAt: row.cert_expires_at ?? null,
+    failedAssertions: row.failed_assertions ?? null,
     checkedAt: row.checked_at,
   };
 }
@@ -54,7 +59,9 @@ async function getHistory(organizationId, projectPublicId, monitorPublicId, pagi
   const total = countRows[0].total;
 
   const [rows] = await db.query(
-    `SELECT check_id, status, http_status, latency_ms, error_code, checked_at
+    `SELECT check_id, status, http_status, latency_ms, error_code,
+            response_headers, response_body_preview, response_size_bytes,
+            cert_expires_at, failed_assertions, checked_at
      FROM monitor_check_results
      WHERE ${whereSql}
      ORDER BY checked_at DESC, id DESC

@@ -11,29 +11,27 @@ const { isBlockedIp } = require('../../../api/src/utils/ssrf');
 /**
  * SSRF-safe HTTP checker.
  *
- * Defends against DNS rebinding by validating the resolved IP at CONNECTION time
- * via a custom dns lookup hook, not merely against the URL string. Enforces:
+ * Defends against DNS rebinding by validating the resolved IP at CONNECTION
+ * time via a custom dns lookup hook, plus a pre-check for IP-literal hosts
+ * which bypass dns.lookup altogether. Enforces:
  *   - http/https only, no credentials in URL
- *   - strict total timeout (per monitor timeout_ms)
+ *   - strict total timeout
  *   - bounded manual redirect handling with per-hop revalidation
- *   - response-size cap (aborts the socket if exceeded)
+ *   - response-size cap on raw bytes (CHECK_MAX_RESPONSE_BYTES)
  *   - no forwarding of internal/authorization headers
  *
- * Returns a structured result; never throws for network failures (those are
- * reported as status 'failure'/'timeout'/'blocked' with an error code).
+ * Phase 15 additions:
+ *   - request body (passed in as a string, sent verbatim)
+ *   - captures response headers, truncated body preview (CHECK_BODY_PREVIEW_BYTES),
+ *     total size, and TLS cert expiry (valid_to) on HTTPS
+ *   - never throws for network failures; returns a structured result
  */
 
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 const ALLOW_PRIVATE = () => env.MONITOR_ALLOW_PRIVATE_TARGETS && !isProduction;
 
-/**
- * Builds a dns.lookup-compatible function that rejects blocked IPs at connect
- * time. When private targets are allowed (dev/test), it defers to the default.
- * @returns {Function}
- */
 function guardedLookup() {
   return function lookup(hostname, options, callback) {
-    // Normalize the (options, callback) overload.
     const cb = typeof options === 'function' ? options : callback;
     const opts = typeof options === 'function' ? {} : options;
 
@@ -51,70 +49,118 @@ function guardedLookup() {
 
 /**
  * Performs a single HTTP(S) request (no redirect following) with SSRF-guarded
- * connection, timeout, and size cap.
+ * connection, timeout, size cap, and full capture.
+ *
  * @param {string} rawUrl
- * @param {{ method: string, timeoutMs: number, headers?: Record<string,string> }} opts
- * @returns {Promise<{ statusCode: number, durationMs: number }>}
+ * @param {{ method: string, timeoutMs: number, headers?: Record<string,string>, body?: string|null }} opts
+ * @returns {Promise<{
+ *   statusCode: number,
+ *   durationMs: number,
+ *   location?: string,
+ *   responseHeaders: Record<string, string>,
+ *   responseBodyPreview: string,
+ *   responseSizeBytes: number,
+ *   certExpiresAt: string|null,
+ * }>}
  */
-function requestOnce(rawUrl, { method, timeoutMs, headers }) {
+function requestOnce(rawUrl, { method, timeoutMs, headers, body }) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
       parsed = new URL(rawUrl);
     } catch (_e) {
-      const err = new Error('Malformed URL');
-      err.code = 'BAD_URL';
-      return reject(err);
+      return reject(Object.assign(new Error('Malformed URL'), { code: 'BAD_URL' }));
     }
 
     if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-      const err = new Error('Disallowed protocol');
-      err.code = 'BAD_SCHEME';
-      return reject(err);
+      return reject(Object.assign(new Error('Disallowed protocol'), { code: 'BAD_SCHEME' }));
     }
     if (parsed.username || parsed.password) {
-      const err = new Error('Credentials in URL are not allowed');
-      err.code = 'BAD_URL';
-      return reject(err);
+      return reject(Object.assign(new Error('Credentials in URL are not allowed'), { code: 'BAD_URL' }));
     }
 
-    // IP-literal hosts bypass the dns.lookup hook (Node connects directly), so
-    // validate them explicitly here. Hostnames are validated in guardedLookup.
-    const hostname = parsed.hostname.replace(/^\[|\]$/g, ''); // strip IPv6 brackets
+    // IP-literal hosts bypass the dns.lookup hook (Node connects directly),
+    // so validate them explicitly.
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
     if (net.isIP(hostname) && !ALLOW_PRIVATE() && isBlockedIp(hostname)) {
-      const err = new Error('Target IP is blocked (SSRF protection)');
-      err.code = 'SSRF_BLOCKED';
-      return reject(err);
+      return reject(Object.assign(new Error('Target IP is blocked (SSRF protection)'), { code: 'SSRF_BLOCKED' }));
     }
 
     const transport = parsed.protocol === 'https:' ? https : http;
     const start = process.hrtime.bigint();
 
+    // If the user supplied a body but did not set content-length, compute it.
+    // We send request headers verbatim; Node writes content-length automatically
+    // when it's absent and req.end(body) is used.
+    const outboundHeaders = {
+      'user-agent': 'PulseGuard/1.0 (+monitor)',
+      ...(headers || {}),
+    };
+
     const req = transport.request(
       rawUrl,
-      {
-        method,
-        lookup: guardedLookup(),
-        // Only forward explicitly-provided safe headers. Never forward auth.
-        headers: { 'user-agent': 'PulseGuard/1.0 (+monitor)', ...(headers || {}) },
-        // Do not send credentials; keep the connection minimal.
-        setHost: true,
-      },
+      { method, lookup: guardedLookup(), headers: outboundHeaders, setHost: true },
       (res) => {
-        let received = 0;
-        // We only need status + timing; drain and discard body under a cap.
+        // TLS cert expiry — only present on HTTPS.
+        let certExpiresAt = null;
+        if (res.socket && typeof res.socket.getPeerCertificate === 'function') {
+          try {
+            const cert = res.socket.getPeerCertificate(false);
+            if (cert && cert.valid_to) {
+              const parsedDate = new Date(cert.valid_to);
+              if (!Number.isNaN(parsedDate.getTime())) {
+                certExpiresAt = parsedDate.toISOString();
+              }
+            }
+          } catch {
+            // Ignore — cert introspection is best-effort.
+          }
+        }
+
+        let totalBytes = 0;
+        const previewChunks = [];
+        let previewBytesCollected = 0;
+
         res.on('data', (chunk) => {
-          received += chunk.length;
-          if (received > env.CHECK_MAX_RESPONSE_BYTES) {
+          totalBytes += chunk.length;
+          if (totalBytes > env.CHECK_MAX_RESPONSE_BYTES) {
             req.destroy(Object.assign(new Error('Response too large'), { code: 'SIZE_LIMIT' }));
+            return;
+          }
+          if (previewBytesCollected < env.CHECK_BODY_PREVIEW_BYTES) {
+            const remaining = env.CHECK_BODY_PREVIEW_BYTES - previewBytesCollected;
+            if (chunk.length <= remaining) {
+              previewChunks.push(chunk);
+              previewBytesCollected += chunk.length;
+            } else {
+              previewChunks.push(chunk.subarray(0, remaining));
+              previewBytesCollected = env.CHECK_BODY_PREVIEW_BYTES;
+            }
           }
         });
+
         res.on('end', () => {
           const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
+          const bodyBuf = Buffer.concat(previewChunks, previewBytesCollected);
+          // Store as UTF-8 best-effort. Binary responses get mojibake in
+          // the preview — acceptable; size + content-type are the truth.
+          const responseBodyPreview = bodyBuf.toString('utf8');
+
+          // Flatten response headers to string:string. Node gives us
+          // string|string[]; collapse arrays with comma-join.
+          const responseHeaders = {};
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            responseHeaders[k] = Array.isArray(v) ? v.join(', ') : String(v);
+          }
+
           resolve({
             statusCode: res.statusCode,
             durationMs: Math.round(durationMs),
             location: res.headers.location,
+            responseHeaders,
+            responseBodyPreview,
+            responseSizeBytes: totalBytes,
+            certExpiresAt,
           });
         });
       }
@@ -123,17 +169,43 @@ function requestOnce(rawUrl, { method, timeoutMs, headers }) {
     req.setTimeout(timeoutMs, () => {
       req.destroy(Object.assign(new Error('Request timed out'), { code: 'TIMEOUT' }));
     });
-
     req.on('error', (err) => reject(err));
-    req.end();
+
+    if (body != null) {
+      req.end(body);
+    } else {
+      req.end();
+    }
   });
 }
 
 /**
  * Runs a full check for a monitor, following bounded redirects with per-hop
  * SSRF revalidation. Returns a structured result suitable for persistence.
- * @param {{ url: string, method: string, timeoutMs: number, expectedStatusMin: number, expectedStatusMax: number, requestHeaders?: object }} monitor
- * @returns {Promise<{ status: 'success'|'failure'|'timeout'|'blocked', httpStatus: number|null, latencyMs: number|null, errorCode: string|null }>}
+ *
+ * Phase 15: monitor.requestBody is passed as the request body (verbatim —
+ * secret substitution happens upstream in the processor). The response
+ * capture is included in the result for storage + Check Detail.
+ *
+ * @param {{
+ *   url: string,
+ *   method: string,
+ *   timeoutMs: number,
+ *   expectedStatusMin: number,
+ *   expectedStatusMax: number,
+ *   requestHeaders?: object,
+ *   requestBody?: string|null,
+ * }} monitor
+ * @returns {Promise<{
+ *   status: 'success'|'failure'|'timeout'|'blocked',
+ *   httpStatus: number|null,
+ *   latencyMs: number|null,
+ *   errorCode: string|null,
+ *   responseHeaders: object|null,
+ *   responseBodyPreview: string|null,
+ *   responseSizeBytes: number|null,
+ *   certExpiresAt: string|null,
+ * }>}
  */
 async function runCheck(monitor) {
   const started = process.hrtime.bigint();
@@ -141,40 +213,48 @@ async function runCheck(monitor) {
   let redirects = 0;
 
   try {
-    // Follow redirects manually so each hop is revalidated by guardedLookup.
-    // (guardedLookup runs on every connection, including redirect targets.)
     // eslint-disable-next-line no-constant-condition
     while (true) {
+      // eslint-disable-next-line no-await-in-loop
       const res = await requestOnce(currentUrl, {
         method: monitor.method || 'GET',
         timeoutMs: monitor.timeoutMs,
         headers: monitor.requestHeaders || undefined,
+        body: monitor.requestBody,
       });
 
       const isRedirect = res.statusCode >= 300 && res.statusCode < 400 && res.location;
       if (isRedirect) {
         if (redirects >= env.CHECK_MAX_REDIRECTS) {
-          return result('failure', res.statusCode, elapsed(started), 'TOO_MANY_REDIRECTS');
+          return failure(res, 'TOO_MANY_REDIRECTS');
         }
         redirects += 1;
-        // Resolve relative redirects against the current URL.
         currentUrl = new URL(res.location, currentUrl).toString();
         continue;
       }
 
-      const ok =
+      const statusOk =
         res.statusCode >= monitor.expectedStatusMin && res.statusCode <= monitor.expectedStatusMax;
-      return result(ok ? 'success' : 'failure', res.statusCode, res.durationMs, ok ? null : 'UNEXPECTED_STATUS');
+      return {
+        status: statusOk ? 'success' : 'failure',
+        httpStatus: res.statusCode,
+        latencyMs: res.durationMs,
+        errorCode: statusOk ? null : 'UNEXPECTED_STATUS',
+        responseHeaders: res.responseHeaders,
+        responseBodyPreview: res.responseBodyPreview,
+        responseSizeBytes: res.responseSizeBytes,
+        certExpiresAt: res.certExpiresAt,
+      };
     }
   } catch (error) {
     const code = error.code || 'ERROR';
     if (code === 'TIMEOUT') {
-      return result('timeout', null, elapsed(started), 'TIMEOUT');
+      return emptyResult('timeout', elapsed(started), 'TIMEOUT');
     }
     if (code === 'SSRF_BLOCKED' || code === 'BAD_SCHEME' || code === 'BAD_URL') {
-      return result('blocked', null, elapsed(started), code);
+      return emptyResult('blocked', elapsed(started), code);
     }
-    return result('failure', null, elapsed(started), normalizeErrorCode(code));
+    return emptyResult('failure', elapsed(started), normalizeErrorCode(code));
   }
 }
 
@@ -182,13 +262,34 @@ function elapsed(startedHr) {
   return Math.round(Number(process.hrtime.bigint() - startedHr) / 1e6);
 }
 
-function result(status, httpStatus, latencyMs, errorCode) {
-  return { status, httpStatus, latencyMs, errorCode };
+/** Result with full capture (used on non-redirect responses). */
+function failure(res, errorCode) {
+  return {
+    status: 'failure',
+    httpStatus: res.statusCode,
+    latencyMs: res.durationMs,
+    errorCode,
+    responseHeaders: res.responseHeaders,
+    responseBodyPreview: res.responseBodyPreview,
+    responseSizeBytes: res.responseSizeBytes,
+    certExpiresAt: res.certExpiresAt,
+  };
 }
 
-/**
- * Maps common Node network error codes to compact, stored error codes.
- */
+/** Result with no response capture (network failure before a response arrived). */
+function emptyResult(status, latencyMs, errorCode) {
+  return {
+    status,
+    httpStatus: null,
+    latencyMs,
+    errorCode,
+    responseHeaders: null,
+    responseBodyPreview: null,
+    responseSizeBytes: null,
+    certExpiresAt: null,
+  };
+}
+
 function normalizeErrorCode(code) {
   const known = new Set([
     'ENOTFOUND',

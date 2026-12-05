@@ -120,8 +120,10 @@ All routes are prefixed with `/api/v1`. List endpoints accept `?page` and
 
 - `GET .../monitors` — list monitors in the project (members; paginated; `?status=` filter).
 - `POST .../monitors` — create (requires `engineer`+). Body: `name`, `url`,
-  optional `method` (GET/HEAD/POST), `intervalSeconds`, `timeoutMs`,
-  `expectedStatusMin/Max`, `requestHeaders`.
+  optional `method` (GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS — Phase 15),
+  `intervalSeconds`, `timeoutMs`, `expectedStatusMin/Max`, `requestHeaders`,
+  `requestBody` (Phase 15, ≤256KB, may embed `${{secrets.NAME}}`),
+  `assertions` (Phase 15, ≤20 per monitor).
 - `GET .../monitors/:monitorId` — get one.
 - `PATCH .../monitors/:monitorId` — update (requires `engineer`+).
 - `POST .../monitors/:monitorId/pause` — set status to `paused` (`engineer`+).
@@ -131,7 +133,10 @@ All routes are prefixed with `/api/v1`. List endpoints accept `?page` and
   `200` with `enqueued: false` when it is disabled.
 - `DELETE .../monitors/:monitorId` — delete (`engineer`+, 204).
 - `GET .../monitors/:monitorId/checks` — paginated check history. Optional
-  `?status=` filter (`success` / `failure` / `timeout` / `blocked`).
+  `?status=` filter (`success` / `failure` / `timeout` / `blocked`). Phase 15:
+  each row now includes `responseHeaders`, `responseBodyPreview` (truncated to
+  `CHECK_BODY_PREVIEW_BYTES`), `responseSizeBytes`, `certExpiresAt`, and
+  `failedAssertions`.
 - `GET .../monitors/:monitorId/summary?window=1h|24h|7d|30d` — uptime %,
   latency min/avg/max, per-status counts over a rolling window. `uptimePercent`
   is `null` when the window has no data (never a misleading 0 or 100). Latency
@@ -160,6 +165,21 @@ prevented by the UNIQUE `(organization_id, dedupe_key, status)` constraint; on
 resolve the dedupe key is rotated with a timestamp suffix so a future outage on
 the same monitor opens a fresh incident without colliding with historical
 resolved rows.
+
+### Secrets (`/organizations/:orgId/secrets`) — Phase 15
+
+- `GET .../secrets` — list name + metadata (values never returned).
+- `POST .../secrets` — create (admin+). Body: `name` (UPPER_SNAKE_CASE), `value`,
+  optional `description`.
+- `GET .../secrets/:secretId` — metadata only.
+- `PATCH .../secrets/:secretId` — rotate value / update description (admin+).
+- `DELETE .../secrets/:secretId` — delete (admin+, 204).
+
+Secrets are encrypted at rest with AES-256-GCM using `SECRETS_ENCRYPTION_KEY`
+(generate with `openssl rand -hex 32`). The API never returns plaintext values
+on any response. Decryption happens exclusively inside the worker, inline when
+a check fires. Reference them in a monitor's headers or body as
+`${{secrets.NAME}}` — the checker substitutes the value just before sending.
 
 ### Notification channels (`/organizations/:orgId/notification-channels`)
 

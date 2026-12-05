@@ -99,6 +99,30 @@ const envSchema = z.object({
   REFRESH_TOKEN_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(30),
   NOTIFICATION_DELIVERY_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(180),
 
+  // Phase 15 — Request/Response depth.
+  // 32-byte key for AES-256-GCM, hex-encoded (64 chars). Required when any
+  // secret is written or read. A dev-only default is provided so local work
+  // does not require the operator to generate one; production rejects it below.
+  SECRETS_ENCRYPTION_KEY: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, 'must be 64 hex characters (32 bytes)')
+    .default('0000000000000000000000000000000000000000000000000000000000000000'),
+  // Max request body persisted on a monitor (in bytes).
+  MONITOR_MAX_REQUEST_BODY_BYTES: z.coerce.number().int().positive().default(262_144),
+  // Bytes of response body captured for Check Detail. Truncated server-side.
+  CHECK_BODY_PREVIEW_BYTES: z.coerce.number().int().positive().max(1_048_576).default(16_384),
+  // Days-before-expiry thresholds that open a TLS_CERT_EXPIRING incident.
+  TLS_CERT_WARN_DAYS: z
+    .string()
+    .default('30,14,7')
+    .transform((s) =>
+      s
+        .split(',')
+        .map((x) => parseInt(x.trim(), 10))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => b - a)
+    ),
+
   // Scheduler. When enabled, a loop periodically enqueues due monitors.
   SCHEDULER_ENABLED: booleanFromString.default('false'),
   // How often the scheduler ticks (ms).
@@ -145,6 +169,11 @@ function loadEnv() {
     }
     if (env.NOTIFICATIONS_ENABLED && env.EMAIL_PROVIDER === 'smtp' && !env.SMTP_HOST) {
       problems.push('  - SMTP_HOST: required when NOTIFICATIONS_ENABLED and EMAIL_PROVIDER=smtp');
+    }
+    if (env.SECRETS_ENCRYPTION_KEY === '00'.repeat(32)) {
+      problems.push(
+        '  - SECRETS_ENCRYPTION_KEY: must be set to a strong value (openssl rand -hex 32) in production'
+      );
     }
     if (problems.length > 0) {
       process.stderr.write(`Invalid environment configuration:\n${problems.join('\n')}\n`);

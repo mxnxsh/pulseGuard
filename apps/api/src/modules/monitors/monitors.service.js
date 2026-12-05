@@ -1,6 +1,6 @@
 'use strict';
 
-const { db } = require('../../db');
+const { db, withTransaction } = require('../../db');
 const { env } = require('../../config/env');
 const ApiError = require('../../utils/ApiError');
 const logger = require('../../utils/logger');
@@ -10,7 +10,7 @@ const { assertSafeUrl, SsrfError } = require('../../utils/ssrf');
 const { requireProjectInOrg } = require('../projects/projects.service');
 const { enqueueCheck } = require('../../queues/checkQueue');
 
-function toPublicMonitor(row) {
+function toPublicMonitor(row, assertions = []) {
   return {
     id: row.public_id,
     name: row.name,
@@ -22,11 +22,44 @@ function toPublicMonitor(row) {
     expectedStatusMax: row.expected_status_max,
     status: row.status,
     requestHeaders: row.request_headers ?? null,
+    requestBody: row.request_body ?? null,
+    assertions: assertions.map((a) => ({
+      id: a.id,
+      type: a.type,
+      target: a.target,
+      operator: a.operator,
+      expected: a.expected,
+    })),
     lastRunAt: row.last_run_at,
     nextRunAt: row.next_run_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+async function loadAssertionsForMonitor(monitorId) {
+  const [rows] = await db.query(
+    `SELECT id, type, target, operator, expected
+     FROM monitor_assertions WHERE monitor_id = ? ORDER BY id`,
+    [monitorId]
+  );
+  return rows;
+}
+
+async function replaceAssertions(conn, monitorId, assertions) {
+  await conn.query('DELETE FROM monitor_assertions WHERE monitor_id = ?', [monitorId]);
+  if (!assertions || assertions.length === 0) return;
+  const values = [];
+  const placeholders = [];
+  for (const a of assertions) {
+    placeholders.push('(?, ?, ?, ?, ?)');
+    values.push(monitorId, a.type, a.target ?? null, a.operator, a.expected);
+  }
+  await conn.query(
+    `INSERT INTO monitor_assertions (monitor_id, type, target, operator, expected)
+     VALUES ${placeholders.join(', ')}`,
+    values
+  );
 }
 
 /**
@@ -83,13 +116,14 @@ async function list(organizationId, projectPublicId, pagination, filters = {}) {
     `SELECT * FROM monitors WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
     [...params, pagination.limit, pagination.offset]
   );
-  return paginated(rows.map(toPublicMonitor), pagination, total);
+  return paginated(rows.map((r) => toPublicMonitor(r)), pagination, total);
 }
 
 async function getById(organizationId, projectPublicId, monitorPublicId) {
   const project = await requireProjectInOrg(organizationId, projectPublicId);
   const row = await requireMonitor(organizationId, project.id, monitorPublicId);
-  return toPublicMonitor(row);
+  const assertions = await loadAssertionsForMonitor(row.id);
+  return toPublicMonitor(row, assertions);
 }
 
 async function create(organizationId, projectPublicId, input) {
@@ -110,28 +144,39 @@ async function create(organizationId, projectPublicId, input) {
   await validateTarget(input.url);
 
   const publicId = generatePublicId();
-  const [result] = await db.query(
-    `INSERT INTO monitors
-       (public_id, organization_id, project_id, name, target_url, method,
-        interval_seconds, timeout_ms, expected_status_min, expected_status_max,
-        request_headers, status, next_run_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', UTC_TIMESTAMP(3))`,
-    [
-      publicId,
+  await withTransaction(async (conn) => {
+    const [result] = await conn.query(
+      `INSERT INTO monitors
+         (public_id, organization_id, project_id, name, target_url, method,
+          interval_seconds, timeout_ms, expected_status_min, expected_status_max,
+          request_headers, request_body, status, next_run_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', UTC_TIMESTAMP(3))`,
+      [
+        publicId,
+        organizationId,
+        project.id,
+        input.name,
+        input.url,
+        input.method,
+        input.intervalSeconds,
+        input.timeoutMs,
+        input.expectedStatusMin,
+        input.expectedStatusMax,
+        input.requestHeaders ? JSON.stringify(input.requestHeaders) : null,
+        input.requestBody ?? null,
+      ]
+    );
+    if (input.assertions && input.assertions.length > 0) {
+      await replaceAssertions(conn, result.insertId, input.assertions);
+    }
+    logger.info('Monitor created', {
       organizationId,
-      project.id,
-      input.name,
-      input.url,
-      input.method,
-      input.intervalSeconds,
-      input.timeoutMs,
-      input.expectedStatusMin,
-      input.expectedStatusMax,
-      input.requestHeaders ? JSON.stringify(input.requestHeaders) : null,
-    ]
-  );
-  logger.info('Monitor created', { organizationId, projectId: project.id, monitorId: result.insertId });
-  return toPublicMonitor(await requireMonitor(organizationId, project.id, publicId));
+      projectId: project.id,
+      monitorId: result.insertId,
+      assertions: input.assertions?.length || 0,
+    });
+  });
+  return getById(organizationId, projectPublicId, publicId);
 }
 
 async function update(organizationId, projectPublicId, monitorPublicId, input) {
@@ -159,31 +204,39 @@ async function update(organizationId, projectPublicId, monitorPublicId, input) {
     ? ', next_run_at = UTC_TIMESTAMP(3)'
     : '';
 
-  await db.query(
-    `UPDATE monitors SET
-       name = COALESCE(?, name),
-       target_url = COALESCE(?, target_url),
-       method = COALESCE(?, method),
-       interval_seconds = COALESCE(?, interval_seconds),
-       timeout_ms = COALESCE(?, timeout_ms),
-       expected_status_min = COALESCE(?, expected_status_min),
-       expected_status_max = COALESCE(?, expected_status_max),
-       request_headers = COALESCE(?, request_headers)
-       ${reArmSql}
-     WHERE id = ?`,
-    [
-      input.name ?? null,
-      input.url ?? null,
-      input.method ?? null,
-      input.intervalSeconds ?? null,
-      input.timeoutMs ?? null,
-      input.expectedStatusMin ?? null,
-      input.expectedStatusMax ?? null,
-      input.requestHeaders !== undefined ? JSON.stringify(input.requestHeaders) : null,
-      monitor.id,
-    ]
-  );
-  return toPublicMonitor(await requireMonitor(organizationId, project.id, monitorPublicId));
+  await withTransaction(async (conn) => {
+    await conn.query(
+      `UPDATE monitors SET
+         name = COALESCE(?, name),
+         target_url = COALESCE(?, target_url),
+         method = COALESCE(?, method),
+         interval_seconds = COALESCE(?, interval_seconds),
+         timeout_ms = COALESCE(?, timeout_ms),
+         expected_status_min = COALESCE(?, expected_status_min),
+         expected_status_max = COALESCE(?, expected_status_max),
+         request_headers = COALESCE(?, request_headers),
+         request_body = COALESCE(?, request_body)
+         ${reArmSql}
+       WHERE id = ?`,
+      [
+        input.name ?? null,
+        input.url ?? null,
+        input.method ?? null,
+        input.intervalSeconds ?? null,
+        input.timeoutMs ?? null,
+        input.expectedStatusMin ?? null,
+        input.expectedStatusMax ?? null,
+        input.requestHeaders !== undefined ? JSON.stringify(input.requestHeaders) : null,
+        input.requestBody ?? null,
+        monitor.id,
+      ]
+    );
+    // null = untouched, array (incl. empty) = replace wholesale.
+    if (Array.isArray(input.assertions)) {
+      await replaceAssertions(conn, monitor.id, input.assertions);
+    }
+  });
+  return getById(organizationId, projectPublicId, monitorPublicId);
 }
 
 /**

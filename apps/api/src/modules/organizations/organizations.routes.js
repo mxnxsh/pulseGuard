@@ -9,6 +9,7 @@ const controller = require('./organizations.controller');
 const projectRoutes = require('../projects/projects.routes');
 const incidentRoutes = require('../incidents/incidents.routes');
 const channelRoutes = require('../notifications/channels.routes');
+const secretRoutes = require('../secrets/secrets.routes');
 const {
   createOrganizationSchema,
   updateOrganizationSchema,
@@ -41,5 +42,8 @@ router.use('/:orgId/incidents', requireOrgMembership(), incidentRoutes);
 
 // Notification channels (CRUD, admin+ for writes).
 router.use('/:orgId/notification-channels', requireOrgMembership(), channelRoutes);
+
+// Secrets (CRUD, admin+ for writes). Values never leave the server on reads.
+router.use('/:orgId/secrets', requireOrgMembership(), secretRoutes);
 
 module.exports = router;

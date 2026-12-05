@@ -18,6 +18,7 @@ tags:
   - name: Monitors
   - name: Metrics
   - name: Incidents
+  - name: Secrets
   - name: NotificationChannels
   - name: Health
 
@@ -391,6 +392,59 @@ paths:
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Incident with events. } }
 
+  /organizations/{orgId}/secrets:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Secrets]
+      summary: List secrets (name + metadata only; values never returned).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Paginated secrets.
+    post:
+      tags: [Secrets]
+      summary: Create a secret (admin+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,63}$' }
+                value: { type: string, maxLength: 4000 }
+                description: { type: string, maxLength: 255 }
+              required: [name, value]
+      responses:
+        '201':
+          description: Created. Response omits the value.
+        '400': { description: SECRET_NAME_TAKEN or VALIDATION_ERROR. }
+
+  /organizations/{orgId}/secrets/{secretId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: secretId
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      tags: [Secrets]
+      summary: Get secret metadata.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Secret. } }
+    patch:
+      tags: [Secrets]
+      summary: Rotate the value or update description (admin+).
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Updated. } }
+    delete:
+      tags: [Secrets]
+      summary: Delete a secret (admin+).
+      security: [{ bearerAuth: [] }]
+      responses: { '204': { description: Deleted. } }
+
   /organizations/{orgId}/notification-channels:
     parameters:
       - $ref: '#/components/parameters/OrgId'
@@ -499,7 +553,7 @@ components:
       properties:
         name: { type: string }
         url: { type: string, format: uri }
-        method: { type: string, enum: [GET, HEAD, POST] }
+        method: { type: string, enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS] }
         intervalSeconds: { type: integer, minimum: 30, maximum: 86400 }
         timeoutMs: { type: integer, minimum: 1000, maximum: 60000 }
         expectedStatusMin: { type: integer, minimum: 100, maximum: 599 }
@@ -507,7 +561,37 @@ components:
         requestHeaders:
           type: object
           additionalProperties: { type: string }
+        requestBody:
+          type: string
+          description: |
+            Inline request body. Sent verbatim with the configured method and
+            content-type header. May contain `${{secrets.NAME}}` placeholders
+            which are substituted by the checker at request time.
+          maxLength: 262144
+        assertions:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/Assertion' }
       required: [name, url]
+    Assertion:
+      type: object
+      properties:
+        type: { type: string, enum: [status, response_time_ms, header, json_path, body_contains, body_regex] }
+        target: { type: string, description: 'header name or JSON path (required for header/json_path)' }
+        operator: { type: string, enum: [eq, ne, gt, gte, lt, lte, contains, not_contains, matches, not_matches, in_range] }
+        expected: { type: string, description: 'value to compare against; for in_range use "min,max"' }
+      required: [type, operator, expected]
+    Secret:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string, pattern: '^[A-Z][A-Z0-9_]{0,63}$' }
+        description: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+      description: |
+        Secret metadata. The plaintext value is NEVER returned by the API —
+        it is only decrypted inline in the worker when a check fires.
     PaginationEnvelope:
       type: object
       properties:

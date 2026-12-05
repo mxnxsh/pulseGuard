@@ -63,6 +63,16 @@ describe('Scheduler service', () => {
     }
   });
 
+  // Isolate from leftover monitors in the DB (demo seed, previous runs) —
+  // any monitor still "due" would be claimed by claimAndEnqueueDue and skew
+  // the global claim counts the tests assert on. Each test inserts its own
+  // monitors with explicit next_run_at values after this blanks the field.
+  beforeEach(async () => {
+    if (available) {
+      await db.query('UPDATE monitors SET next_run_at = NULL');
+    }
+  });
+
   async function setup() {
     const { orgId, projectId } = await insertOrgAndProject();
     orgsCreated.push(orgId);
