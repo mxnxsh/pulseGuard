@@ -10,6 +10,7 @@ const projectRoutes = require('../projects/projects.routes');
 const incidentRoutes = require('../incidents/incidents.routes');
 const channelRoutes = require('../notifications/channels.routes');
 const secretRoutes = require('../secrets/secrets.routes');
+const maintenanceWindowRoutes = require('../operations/maintenanceWindows.routes');
 const {
   createOrganizationSchema,
   updateOrganizationSchema,
@@ -45,5 +46,12 @@ router.use('/:orgId/notification-channels', requireOrgMembership(), channelRoute
 
 // Secrets (CRUD, admin+ for writes). Values never leave the server on reads.
 router.use('/:orgId/secrets', requireOrgMembership(), secretRoutes);
+
+// Maintenance windows (Phase 16): engineer+ writes, members read.
+router.use(
+  '/:orgId/maintenance-windows',
+  requireOrgMembership(),
+  maintenanceWindowRoutes
+);
 
 module.exports = router;

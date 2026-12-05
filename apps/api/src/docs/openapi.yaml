@@ -20,6 +20,9 @@ tags:
   - name: Incidents
   - name: Secrets
   - name: NotificationChannels
+  - name: Imports
+  - name: Exports
+  - name: MaintenanceWindows
   - name: Health
 
 paths:
@@ -472,7 +475,177 @@ paths:
                   required: [to]
                 enabled: { type: boolean }
               required: [name, config]
+      responses:
+        '201':
+          description: Created.
+      x-notes: |
+        Config shape depends on `type`:
+        - email:   `{ to }`
+        - slack:   `{ webhookUrl }`  (must be https)
+        - webhook: `{ url, hmacSecret?, hmacHeader? }`
+        Secrets (webhook `hmacSecret`, slack full URL, email recipient) are
+        redacted on read.
+
+  # ---------------------------------------------------------------------------
+  # Phase 16 — Bulk import (cURL / OpenAPI 3 / Postman v2.1).
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/projects/{projectId}/imports/preview:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [Imports]
+      summary: Parse an import payload and return monitor candidates (engineer+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                source: { type: string, enum: [curl, openapi, postman] }
+                content: { type: string, description: 'Payload text (≤5MB).' }
+                baseUrl: { type: string, description: 'Override for relative OpenAPI servers.' }
+              required: [source, content]
+      responses:
+        '200':
+          description: Parsed preview (no DB writes).
+        '400':
+          description: Parse error (returned with code IMPORT_PARSE_ERROR).
+
+  /organizations/{orgId}/projects/{projectId}/imports/commit:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [Imports]
+      summary: Bulk-create monitors from previewed candidates (engineer+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                candidates:
+                  type: array
+                  items: { type: object }
+              required: [candidates]
+      responses:
+        '201':
+          description: Import complete; per-candidate success/failure in the response.
+
+  # ---------------------------------------------------------------------------
+  # Phase 16 — Bulk monitor operations.
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/projects/{projectId}/monitors/bulk:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [Monitors]
+      summary: Pause, resume, or delete multiple monitors in one call (engineer+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action: { type: string, enum: [pause, resume, delete] }
+                monitorIds:
+                  type: array
+                  items: { type: string }
+              required: [action, monitorIds]
+      responses:
+        '200':
+          description: Per-id success/failure outcomes.
+
+  # ---------------------------------------------------------------------------
+  # Phase 16 — CSV exports.
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/projects/{projectId}/exports/check-history.csv:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Exports]
+      summary: Download check history for the project as CSV.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: CSV body streamed with Content-Disposition attachment.
+          content:
+            text/csv:
+              schema: { type: string }
+
+  /organizations/{orgId}/projects/{projectId}/exports/incidents.csv:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Exports]
+      summary: Download incidents for the project as CSV.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: CSV body streamed with Content-Disposition attachment.
+
+  # ---------------------------------------------------------------------------
+  # Phase 16 — Maintenance windows.
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/maintenance-windows:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [MaintenanceWindows]
+      summary: List maintenance windows.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Paginated windows. } }
+    post:
+      tags: [MaintenanceWindows]
+      summary: Create a maintenance window (engineer+).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+                startAt: { type: string, format: date-time }
+                endAt: { type: string, format: date-time }
+                projectId: { type: string, nullable: true }
+                monitorId: { type: string, nullable: true }
+              required: [reason, startAt, endAt]
       responses: { '201': { description: Created. } }
+
+  /organizations/{orgId}/maintenance-windows/{windowId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: windowId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [MaintenanceWindows]
+      summary: Get a maintenance window.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Window. } }
+    patch:
+      tags: [MaintenanceWindows]
+      summary: Update reason / start / end (engineer+). Scope is immutable.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Updated. } }
+    delete:
+      tags: [MaintenanceWindows]
+      summary: Delete a maintenance window (engineer+).
+      security: [{ bearerAuth: [] }]
+      responses: { '204': { description: Deleted. } }
 
 components:
   securitySchemes:

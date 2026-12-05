@@ -7,6 +7,7 @@ const logger = require('../../utils/logger');
 const { generatePublicId } = require('../../utils/ids');
 const { paginated } = require('../../utils/pagination');
 const { enqueueForIncident } = require('../notifications/notifications.service');
+const { isMonitorSuppressed } = require('../operations/maintenanceWindows.service');
 
 /**
  * Deterministic dedupe key for a monitor's down-state incidents. The UNIQUE
@@ -140,6 +141,24 @@ async function evaluateAfterCheck({ monitorId, organizationId }) {
       }
 
       if (!allFailing) {
+        return { action: 'none' };
+      }
+
+      // Phase 16: honor active maintenance windows. Do not open a new
+      // incident for a monitor that is explicitly down for maintenance.
+      // Recovery still works normally (an already-open incident resolves
+      // once the monitor recovers, regardless of windows).
+      // Reuse the transaction connection to avoid pool starvation under
+      // concurrent incident evaluations.
+      const suppressed = await isMonitorSuppressed(
+        { organizationId, projectId: monitor.project_id, monitorId },
+        conn
+      );
+      if (suppressed) {
+        logger.info('Incident open suppressed by maintenance window', {
+          organizationId,
+          monitorId,
+        });
         return { action: 'none' };
       }
 

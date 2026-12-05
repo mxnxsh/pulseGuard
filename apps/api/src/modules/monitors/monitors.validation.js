@@ -149,4 +149,15 @@ const listMonitorsQuerySchema = z.object({
   status: z.enum(['active', 'paused', 'disabled']).optional(),
 });
 
-module.exports = { createMonitorSchema, updateMonitorSchema, listMonitorsQuerySchema };
+// Phase 16 — bulk pause/resume/delete up to 200 monitors in one call.
+const bulkMonitorsSchema = z.object({
+  action: z.enum(['pause', 'resume', 'delete']),
+  monitorIds: z.array(z.string().min(1).max(26)).min(1).max(200),
+});
+
+module.exports = {
+  createMonitorSchema,
+  updateMonitorSchema,
+  listMonitorsQuerySchema,
+  bulkMonitorsSchema,
+};

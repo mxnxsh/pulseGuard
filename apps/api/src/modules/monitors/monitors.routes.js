@@ -6,7 +6,7 @@ const { validateBody } = require('../../middleware/validate');
 const { requireOrgRole } = require('../authz/authz');
 const controller = require('./monitors.controller');
 const metricsController = require('../metrics/metrics.controller');
-const { createMonitorSchema, updateMonitorSchema } = require('./monitors.validation');
+const { createMonitorSchema, updateMonitorSchema, bulkMonitorsSchema } = require('./monitors.validation');
 
 // mergeParams: inherit :orgId and :projectId from parent routers.
 const router = express.Router({ mergeParams: true });
@@ -35,5 +35,13 @@ router.post('/:monitorId/pause', requireOrgRole('engineer'), asyncHandler(contro
 router.post('/:monitorId/resume', requireOrgRole('engineer'), asyncHandler(controller.resume));
 router.post('/:monitorId/run', requireOrgRole('engineer'), asyncHandler(controller.run));
 router.delete('/:monitorId', requireOrgRole('engineer'), asyncHandler(controller.remove));
+
+// Phase 16 — bulk pause/resume/delete.
+router.post(
+  '/bulk',
+  requireOrgRole('engineer'),
+  validateBody(bulkMonitorsSchema),
+  asyncHandler(controller.bulk)
+);
 
 module.exports = router;

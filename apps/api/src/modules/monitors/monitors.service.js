@@ -293,4 +293,79 @@ async function resolveMonitor(organizationId, projectPublicId, monitorPublicId) 
   return requireMonitor(organizationId, project.id, monitorPublicId);
 }
 
-module.exports = { list, getById, create, update, setStatus, remove, runNow, resolveMonitor };
+/**
+ * Bulk operation: pause, resume, or delete multiple monitors in one request.
+ * Ownership is enforced per id (unknown or cross-tenant ids are reported in
+ * `failed` rather than aborting the batch). Returns per-id outcomes so the UI
+ * can show a progress table.
+ */
+async function bulk(organizationId, projectPublicId, action, monitorIds) {
+  if (!['pause', 'resume', 'delete'].includes(action)) {
+    throw ApiError.badRequest(`Unknown bulk action: ${action}`);
+  }
+  if (!Array.isArray(monitorIds) || monitorIds.length === 0) {
+    throw ApiError.badRequest('monitorIds must be a non-empty array');
+  }
+  const project = await requireProjectInOrg(organizationId, projectPublicId);
+
+  // Load all referenced monitors at once, scoped to the project so other-
+  // project ids become `not_found`.
+  const placeholders = monitorIds.map(() => '?').join(',');
+  const [rows] = await db.query(
+    `SELECT id, public_id FROM monitors
+     WHERE organization_id = ? AND project_id = ? AND public_id IN (${placeholders})`,
+    [organizationId, project.id, ...monitorIds]
+  );
+  const byPublic = new Map(rows.map((r) => [r.public_id, r]));
+
+  const succeeded = [];
+  const failed = [];
+
+  for (const publicId of monitorIds) {
+    const monitor = byPublic.get(publicId);
+    if (!monitor) {
+      failed.push({ id: publicId, error: 'not_found' });
+      continue;
+    }
+    try {
+      if (action === 'pause') {
+        await db.query(
+          'UPDATE monitors SET status = ?, next_run_at = NULL WHERE id = ?',
+          ['paused', monitor.id]
+        );
+      } else if (action === 'resume') {
+        await db.query(
+          'UPDATE monitors SET status = ?, next_run_at = UTC_TIMESTAMP(3) WHERE id = ?',
+          ['active', monitor.id]
+        );
+      } else {
+        await db.query('DELETE FROM monitors WHERE id = ?', [monitor.id]);
+      }
+      succeeded.push({ id: publicId });
+    } catch (error) {
+      failed.push({ id: publicId, error: error?.message || 'operation failed' });
+    }
+  }
+
+  logger.info('Bulk monitor operation', {
+    organizationId,
+    projectId: project.id,
+    action,
+    succeeded: succeeded.length,
+    failed: failed.length,
+  });
+
+  return { action, succeeded, failed, counts: { requested: monitorIds.length, succeeded: succeeded.length, failed: failed.length } };
+}
+
+module.exports = {
+  list,
+  getById,
+  create,
+  update,
+  setStatus,
+  remove,
+  runNow,
+  resolveMonitor,
+  bulk,
+};

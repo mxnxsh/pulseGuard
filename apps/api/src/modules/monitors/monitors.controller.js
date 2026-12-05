@@ -79,4 +79,14 @@ async function run(req, res) {
   res.status(result.enqueued ? 202 : 200).json(result);
 }
 
-module.exports = { list, get, create, update, pause, resume, remove, run };
+async function bulk(req, res) {
+  const result = await service.bulk(
+    req.membership.organizationId,
+    req.params.projectId,
+    req.body.action,
+    req.body.monitorIds
+  );
+  res.status(200).json(result);
+}
+
+module.exports = { list, get, create, update, pause, resume, remove, run, bulk };

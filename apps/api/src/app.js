@@ -52,8 +52,10 @@ function createApp() {
     })
   );
 
-  app.use(express.json({ limit: '1mb' }));
-  app.use(express.urlencoded({ extended: false, limit: '1mb' }));
+  // 5MB cap accommodates Phase 16 imports (OpenAPI specs, Postman collections)
+  // while still bounding the body size well below any DoS concern.
+  app.use(express.json({ limit: '5mb' }));
+  app.use(express.urlencoded({ extended: false, limit: '5mb' }));
 
   app.use(httpLogger());
 

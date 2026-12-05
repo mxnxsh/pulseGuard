@@ -183,15 +183,81 @@ a check fires. Reference them in a monitor's headers or body as
 
 ### Notification channels (`/organizations/:orgId/notification-channels`)
 
+Three types are supported (Phase 16):
+
+- `email` — `config: { to }`. Recipient is redacted on read.
+- `slack` — `config: { webhookUrl }`. Must be https. The URL is redacted
+  on read.
+- `webhook` — `config: { url, hmacSecret?, hmacHeader? }`. Generic HTTP POST
+  of the incident payload. When `hmacSecret` is set (≥16 chars), each
+  outbound request includes `X-PulseGuard-Signature: sha256=<hex>` where
+  `<hex>` is the HMAC-SHA256 of the request body. Secret is never returned
+  on read (API echoes `{ hmacConfigured: true }` instead).
+
+Endpoints:
+
 - `GET .../notification-channels` — list channels (paginated).
-- `POST .../notification-channels` — create (admin+). Body: `name`, `config.to`
-  email, optional `enabled`.
+- `POST .../notification-channels` — create (admin+). Body: `name`, `type`,
+  `config` (type-specific), optional `enabled`.
 - `GET .../notification-channels/:channelId` — get one.
-- `PATCH .../notification-channels/:channelId` — update (admin+).
+- `PATCH .../notification-channels/:channelId` — update (admin+). When
+  changing config, include `type` so validation can pick the right schema.
 - `DELETE .../notification-channels/:channelId` — delete (admin+, 204).
 
-The recipient email is always **redacted** in responses (`o***@domain`) so
-channels can be listed safely in a shared UI.
+### Bulk monitor operations (Phase 16)
+
+- `POST .../projects/:projectId/monitors/bulk` — pause, resume, or delete up
+  to 200 monitors in one request (engineer+). Body:
+  `{ action: 'pause'|'resume'|'delete', monitorIds: [publicId, …] }`.
+  Returns `{ succeeded, failed, counts }` — unknown ids become `failed`
+  entries rather than aborting the batch.
+
+### Bulk import (Phase 16)
+
+- `POST .../projects/:projectId/imports/preview` (engineer+) — parse a cURL
+  command, OpenAPI 3 spec, or Postman v2.1 collection and return monitor
+  candidates. Body: `{ source: 'curl'|'openapi'|'postman', content, baseUrl? }`.
+  Returns `{ info, candidates, warnings, secretCandidates }`. No DB writes.
+- `POST .../projects/:projectId/imports/commit` (engineer+) — bulk-create the
+  candidates. Body: `{ candidates: [...] }`. Respects
+  `MONITOR_MAX_PER_PROJECT` and reports per-candidate pass/fail.
+
+The cURL parser handles bash / cmd (`^`) / PowerShell (` ` `) line
+continuations, `-X/-H/-u/--json/--data-urlencode`, and infers POST when a body
+is present. The OpenAPI parser walks `paths`, fills path params from
+example/default/enum, and inlines first-match `application/json` request-body
+examples. Postman parses v2.1 collections, substitutes `{{var}}` from
+collection variables + caller overrides, and surfaces unresolved `{{var}}` as
+`secretCandidates` for post-import secret storage.
+
+### Maintenance windows (Phase 16)
+
+- `GET /organizations/:orgId/maintenance-windows` — paginated list (members).
+- `POST /organizations/:orgId/maintenance-windows` — create (engineer+). Body:
+  `{ reason, startAt, endAt, projectId?, monitorId? }`. Scope is OR-based:
+  monitor-scope > project-scope > org-wide (any match suppresses).
+- `GET /organizations/:orgId/maintenance-windows/:windowId` — one.
+- `PATCH /organizations/:orgId/maintenance-windows/:windowId` — update reason /
+  times (engineer+). Scope is immutable post-creation.
+- `DELETE /organizations/:orgId/maintenance-windows/:windowId` — delete
+  (engineer+, 204).
+
+During an active window:
+
+- Incident **open** is suppressed (`evaluateAfterCheck` checks
+  `isMonitorSuppressed` inside its transaction).
+- Notification **dispatch** is suppressed (deliveries are marked `cancelled`
+  with `last_error = 'maintenance window active'`).
+- Already-open incidents still **resolve** normally when the monitor recovers.
+
+### CSV exports (Phase 16)
+
+- `GET .../projects/:projectId/exports/check-history.csv` — streams check
+  history for the project (RFC 4180 quoting, ISO-8601 dates, 50,000-row cap).
+- `GET .../projects/:projectId/exports/incidents.csv` — streams incidents for
+  the project.
+
+Both require authentication and return `Content-Disposition: attachment`.
 
 ## Alerts & notifications
 
