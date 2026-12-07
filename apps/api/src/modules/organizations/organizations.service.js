@@ -115,4 +115,19 @@ async function update(organizationId, role, { name }) {
   return getById(organizationId, role);
 }
 
-module.exports = { listForUser, getById, create, update };
+/**
+ * Phase 18 — fetch an org by internal id for the API-key path. Returns the
+ * org with a synthetic role derived from the key's scopes. Used by the
+ * org list endpoint when the caller is a machine token.
+ */
+async function getByInternalIdForApiKey(organizationId) {
+  const [rows] = await db.query(
+    `SELECT public_id, name, slug, status, created_at, updated_at
+     FROM organizations WHERE id = ? AND status <> 'deleted'`,
+    [organizationId]
+  );
+  if (rows.length === 0) throw ApiError.notFound('Organization not found');
+  return toPublicOrg({ ...rows[0], role: 'api-key' });
+}
+
+module.exports = { listForUser, getById, create, update, getByInternalIdForApiKey };

@@ -24,6 +24,9 @@ tags:
   - name: Exports
   - name: MaintenanceWindows
   - name: Flows
+  - name: Members
+  - name: ApiKeys
+  - name: AuditLog
   - name: Health
 
 paths:
@@ -758,12 +761,176 @@ paths:
       security: [{ bearerAuth: [] }]
       responses: { '200': { description: Paginated run history. } }
 
+  # ---------------------------------------------------------------------------
+  # Phase 18 — Team & Governance.
+  # ---------------------------------------------------------------------------
+  /auth/accept-invite:
+    post:
+      tags: [Auth]
+      summary: Accept an organization invite by token (unauthenticated).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 8, description: 'Required if invitee has no account yet.' }
+                fullName: { type: string }
+              required: [token]
+      responses:
+        '200': { description: Membership activated. }
+        '400': { description: Invalid or expired token. }
+
+  /organizations/{orgId}/members:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [Members]
+      summary: List members and pending invites.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Paginated member list. } }
+
+  /organizations/{orgId}/members/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string, description: 'User public_id.' }
+    patch:
+      tags: [Members]
+      summary: Change a member's role (admin+). Owner-affecting changes require owner.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { type: string, enum: [viewer, engineer, admin, owner] }
+              required: [role]
+      responses:
+        '200': { description: Updated. }
+        '400': { description: Would demote the last owner. }
+    delete:
+      tags: [Members]
+      summary: Remove a member (admin+). Owner removals require owner.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Removed. }
+        '400': { description: Would remove the last owner. }
+
+  /organizations/{orgId}/members/invites:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      tags: [Members]
+      summary: Create a pending invite (admin+). Returns the raw token exactly once.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                role: { type: string, enum: [viewer, engineer, admin, owner] }
+              required: [email]
+      responses: { '201': { description: Created. Response includes the one-time token. } }
+
+  /organizations/{orgId}/members/invites/{inviteId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: inviteId
+        in: path
+        required: true
+        schema: { type: integer }
+    delete:
+      tags: [Members]
+      summary: Cancel a pending invite (admin+, 204).
+      security: [{ bearerAuth: [] }]
+      responses: { '204': { description: Cancelled. } }
+
+  /organizations/{orgId}/api-keys:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [ApiKeys]
+      summary: List non-revoked API keys (admin+). Raw tokens are never returned.
+      security: [{ bearerAuth: [] }]
+      responses: { '200': { description: Paginated keys. } }
+    post:
+      tags: [ApiKeys]
+      summary: Create an API key (admin+). Returns the raw token ONCE.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string, enum: [read, 'monitors:write', admin] }
+                expiresAt: { type: string, format: date-time, nullable: true }
+              required: [name, scopes]
+      responses: { '201': { description: Key created. Response includes `token` (once). } }
+
+  /organizations/{orgId}/api-keys/{keyId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [ApiKeys]
+      summary: Revoke an API key (admin+, 204).
+      security: [{ bearerAuth: [] }]
+      responses: { '204': { description: Revoked. } }
+
+  /organizations/{orgId}/audit:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      tags: [AuditLog]
+      summary: List audit entries (admin+).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: actorUserId
+          in: query
+          schema: { type: integer }
+        - name: resourceType
+          in: query
+          schema: { type: string }
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+      responses: { '200': { description: Paginated audit rows. } }
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    apiKeyAuth:
+      type: http
+      scheme: ApiKey
+      description: |
+        Programmatic access. Issued by `POST /organizations/:orgId/api-keys`
+        and presented as `Authorization: ApiKey <token>`. Scopes map to
+        effective roles&#58; `read`→viewer, `monitors:write`→engineer, `admin`→admin.
+        Secret values are never readable via any API key.
   parameters:
     Page:
       name: page

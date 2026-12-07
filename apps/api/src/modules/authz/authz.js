@@ -11,15 +11,29 @@ const ROLE_RANK = {
   owner: 4,
 };
 
-/**
- * Loads an active membership row for a user in an organization identified by its
- * public_id. Returns null when the org does not exist or the user is not an
- * active member. Deliberately does not distinguish those cases to avoid leaking
- * organization existence to non-members.
- * @param {number} userId internal user id
- * @param {string} orgPublicId organization public_id
- * @returns {Promise<{ organizationId: number, orgPublicId: string, role: string }|null>}
- */
+// Phase 18 — API-key scope → effective role mapping. The order matters: the
+// highest scope the key has decides its effective role.
+//
+// This lets scope checks compose with the existing requireOrgRole middleware:
+// a token with 'admin' scope passes requireOrgRole('admin'); a 'read' token
+// passes 'viewer' only; etc. Exception: no API key can ever read secret
+// values — that path is additionally guarded with requireNotApiKey below.
+const SCOPE_RANK = {
+  read: 'viewer',
+  'monitors:write': 'engineer',
+  admin: 'admin',
+};
+
+function scopesToRole(scopes) {
+  let best = null;
+  for (const s of scopes || []) {
+    const role = SCOPE_RANK[s];
+    if (!role) continue;
+    if (!best || ROLE_RANK[role] > ROLE_RANK[best]) best = role;
+  }
+  return best;
+}
+
 async function loadMembership(userId, orgPublicId) {
   const [rows] = await db.query(
     `SELECT o.id AS organization_id, o.public_id AS org_public_id, m.role AS role
@@ -32,9 +46,7 @@ async function loadMembership(userId, orgPublicId) {
      LIMIT 1`,
     [orgPublicId, userId]
   );
-  if (rows.length === 0) {
-    return null;
-  }
+  if (rows.length === 0) return null;
   return {
     organizationId: rows[0].organization_id,
     orgPublicId: rows[0].org_public_id,
@@ -43,19 +55,48 @@ async function loadMembership(userId, orgPublicId) {
 }
 
 /**
- * Requires that the authenticated user is an active member of the organization
- * named by the :orgId route param. Attaches req.membership on success.
- * Responds 404 (not 403) for non-members so org existence is not revealed.
- * @returns {import('express').RequestHandler}
+ * Enforces membership for the :orgId route param. Accepts either:
+ *   - A Bearer-authenticated user who is an active member of the org, OR
+ *   - An ApiKey token whose stored organization_id matches the :orgId org.
+ *
+ * For an API key, the effective `role` is derived from its scopes via
+ * SCOPE_RANK so downstream `requireOrgRole` checks work uniformly.
+ *
+ * Non-member / wrong-org → 404 (not 403), so org existence isn't leaked.
  */
 function requireOrgMembership() {
   return async function requireOrgMembershipMiddleware(req, _res, next) {
     try {
       const orgPublicId = req.params.orgId;
-      const membership = await loadMembership(req.auth.userId, orgPublicId);
-      if (!membership) {
-        return next(ApiError.notFound('Organization not found'));
+
+      // API-key path: look up the org by public id and verify the key is scoped
+      // to it. Attach a synthetic membership so later role checks work.
+      if (req.apiKey) {
+        const [rows] = await db.query(
+          `SELECT id FROM organizations
+           WHERE public_id = ? AND status <> 'deleted'
+           LIMIT 1`,
+          [orgPublicId]
+        );
+        if (rows.length === 0 || rows[0].id !== req.apiKey.organizationId) {
+          return next(ApiError.notFound('Organization not found'));
+        }
+        const effectiveRole = scopesToRole(req.apiKey.scopes) || 'viewer';
+        req.membership = {
+          organizationId: req.apiKey.organizationId,
+          orgPublicId,
+          role: effectiveRole,
+          viaApiKey: true,
+        };
+        return next();
       }
+
+      // Bearer path.
+      if (!req.auth) {
+        return next(ApiError.unauthorized('Authentication required'));
+      }
+      const membership = await loadMembership(req.auth.userId, orgPublicId);
+      if (!membership) return next(ApiError.notFound('Organization not found'));
       req.membership = membership;
       return next();
     } catch (error) {
@@ -64,13 +105,6 @@ function requireOrgMembership() {
   };
 }
 
-/**
- * Requires the authenticated user's role in the org to meet or exceed a minimum.
- * Must run after requireOrgMembership. Responds 403 when the member lacks the
- * required role (the resource is known to exist to them, so 403 is appropriate).
- * @param {'viewer'|'engineer'|'admin'|'owner'} minRole
- * @returns {import('express').RequestHandler}
- */
 function requireOrgRole(minRole) {
   const required = ROLE_RANK[minRole];
   return function requireOrgRoleMiddleware(req, _res, next) {
@@ -85,4 +119,29 @@ function requireOrgRole(minRole) {
   };
 }
 
-module.exports = { loadMembership, requireOrgMembership, requireOrgRole, ROLE_RANK };
+/**
+ * Hard-stop for actions that must only run under a Bearer-authenticated user
+ * (no API-key path). Example: reading secret values via `GET /secrets/:id`
+ * would otherwise be reachable by an `admin`-scoped token. Mount AFTER
+ * requireOrgMembership.
+ */
+function requireNotApiKey() {
+  return function requireNotApiKeyMiddleware(req, _res, next) {
+    if (req.membership?.viaApiKey) {
+      return next(ApiError.forbidden('This action is not permitted via API key', {
+        code: 'API_KEY_FORBIDDEN',
+      }));
+    }
+    return next();
+  };
+}
+
+module.exports = {
+  loadMembership,
+  requireOrgMembership,
+  requireOrgRole,
+  requireNotApiKey,
+  ROLE_RANK,
+  SCOPE_RANK,
+  scopesToRole,
+};

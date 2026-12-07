@@ -333,6 +333,60 @@ monitors but with a `flow:{id}:down` dedupe key. Maintenance windows apply:
 a monitor- or project-scoped window suppresses flow incident creation in
 scope.
 
+### Members, invites, API keys, audit log (Phase 18)
+
+**Member management** (`/organizations/:orgId/members`):
+
+- `GET /members` — list members + pending invites.
+- `POST /members/invites` (admin+) — body `{ email, role }`. Returns the
+  raw invite token exactly once; a production deployment would email the
+  acceptance link, this response is the stub so the UI can render a
+  copyable link.
+- `DELETE /members/invites/:inviteId` (admin+) — cancel.
+- `PATCH /members/:userId` (admin+) — `{ role }`. Owner-affecting changes
+  need owner privilege. Last-owner protection refuses demotion or removal
+  if it would leave the org without an owner.
+- `DELETE /members/:userId` (admin+).
+
+**Accept invite** (`POST /auth/accept-invite`, unauthenticated): body
+`{ token, password?, fullName? }`. If the invited email has no account yet,
+password + fullName are required. Expired tokens (72h TTL) reject with
+`INVITE_EXPIRED`.
+
+**API keys** (`/organizations/:orgId/api-keys`, admin-only):
+
+- `POST /api-keys` — body `{ name, scopes, expiresAt? }`. Returns
+  `{ apiKey: { ..., token } }` where `token = pg_<base64url>`. The raw
+  token is SHA-256 hashed at rest; it is **never** returned by any
+  subsequent endpoint. Scopes are any combination of `read`,
+  `monitors:write`, `admin`.
+- `GET /api-keys` — list non-revoked keys (metadata + scopes only).
+- `DELETE /api-keys/:keyId` — revoke.
+
+**Using an API key**: present `Authorization: ApiKey <token>` on any
+`/organizations/:orgId/...` endpoint. The middleware resolves the key,
+verifies it's scoped to the `:orgId` in the path (404 otherwise), and
+attaches a synthetic membership whose role is derived from the highest
+scope:
+
+| Scope | Effective role |
+| --- | --- |
+| `read` | viewer |
+| `monitors:write` | engineer |
+| `admin` | admin |
+
+Secrets are never readable via any API endpoint — the `secrets.service`
+returns metadata only. `GET /users/me` is blocked for API keys with 403
+`API_KEY_FORBIDDEN` (no user-level concept for a machine token). Organization
+deletion is not implemented, so an `admin`-scoped key cannot nuke the org.
+
+**Audit log** (`GET /organizations/:orgId/audit`, admin+): every
+state-changing action produces a row with actor, resource, action, IP
+(packed VARBINARY(16) — IPv4 + IPv6), User-Agent, and structured metadata.
+Supported filters: `actorUserId`, `resourceType`, `action`, `since`. Secret
+values, HMAC keys, and raw API key tokens are never recorded in audit
+metadata — verified by a dedicated test.
+
 ## Alerts & notifications
 
 When `NOTIFICATIONS_ENABLED=true`, incident state changes (open / resolve)

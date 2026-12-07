@@ -17,7 +17,7 @@ async function get(req, res) {
 async function create(req, res) {
   const project = await service.create(
     req.membership.organizationId,
-    req.auth.userId,
+    req.auth?.userId || null,
     req.body
   );
   res.status(201).json({ project });

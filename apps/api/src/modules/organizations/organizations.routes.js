@@ -11,6 +11,9 @@ const incidentRoutes = require('../incidents/incidents.routes');
 const channelRoutes = require('../notifications/channels.routes');
 const secretRoutes = require('../secrets/secrets.routes');
 const maintenanceWindowRoutes = require('../operations/maintenanceWindows.routes');
+const auditRoutes = require('../audit/audit.routes');
+const memberRoutes = require('../members/members.routes');
+const apiKeyRoutes = require('../apiKeys/apiKeys.routes');
 const {
   createOrganizationSchema,
   updateOrganizationSchema,
@@ -53,5 +56,15 @@ router.use(
   requireOrgMembership(),
   maintenanceWindowRoutes
 );
+
+// Audit log (Phase 18): admin-only read access, scoped to the org.
+router.use('/:orgId/audit', requireOrgMembership(), auditRoutes);
+
+// Members + invites (Phase 18): members can list; admin+ for invites and
+// role changes; owner-only paths are enforced in the service.
+router.use('/:orgId/members', requireOrgMembership(), memberRoutes);
+
+// API keys (Phase 18): admin+ for create/list/revoke.
+router.use('/:orgId/api-keys', requireOrgMembership(), apiKeyRoutes);
 
 module.exports = router;
