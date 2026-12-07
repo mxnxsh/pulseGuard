@@ -90,11 +90,25 @@ async function evaluateAfterCheck({ monitorId, organizationId }) {
   const result = await withTransaction(async (conn) => {
     // Serialize concurrent evaluations for this monitor.
     const [monitorRows] = await conn.query(
-      `SELECT id, organization_id, project_id, name FROM monitors WHERE id = ? FOR UPDATE`,
+      `SELECT id, organization_id, project_id, name, regions FROM monitors WHERE id = ? FOR UPDATE`,
       [monitorId]
     );
     const monitor = monitorRows[0];
     if (!monitor) return { action: 'none' };
+
+    // Phase 19 — quorum evaluation for multi-region monitors.
+    const configuredRegions = parseRegionsJson(monitor.regions);
+    if (configuredRegions && configuredRegions.length > 1) {
+      return evaluateQuorum({
+        conn,
+        monitor,
+        monitorId,
+        organizationId,
+        configuredRegions,
+        failureN,
+        successM,
+      });
+    }
 
     // Load the last window results in reverse-chronological order.
     const [resultRows] = await conn.query(
@@ -461,6 +475,173 @@ async function evaluateAfterFlowCheck({ flowId, organizationId }) {
     }
   }
   return result;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 19 — Multi-region quorum evaluation.
+// -----------------------------------------------------------------------------
+
+/**
+ * Evaluates incident state for a monitor configured with multiple regions.
+ *
+ * For each configured region we take its last N results. A region is "failing"
+ * when its most recent N results were all non-success. A region is
+ * "recovering" when its most recent M results were all success.
+ *
+ * Quorum = floor(regionCount / 2) + 1. A majority of regions failing opens an
+ * incident; a majority recovering resolves. This matches the roadmap acceptance
+ * criterion: "incidents open only when a majority of regions fail by default".
+ *
+ * Partial-outage visibility is captured in incident metadata so operators can
+ * see which specific regions are down.
+ */
+async function evaluateQuorum({
+  conn,
+  monitor,
+  monitorId,
+  organizationId,
+  configuredRegions,
+  failureN,
+  successM,
+}) {
+  const regionCount = configuredRegions.length;
+  const quorum = Math.floor(regionCount / 2) + 1;
+  const perRegionWindow = Math.max(failureN, successM);
+  // Pull enough rows to cover every region's window with headroom.
+  const fetchLimit = perRegionWindow * regionCount * 2;
+
+  const [rows] = await conn.query(
+    `SELECT region, status, id FROM monitor_check_results
+     WHERE monitor_id = ? ORDER BY id DESC LIMIT ?`,
+    [monitorId, fetchLimit]
+  );
+  if (rows.length === 0) return { action: 'none' };
+
+  const perRegion = new Map(configuredRegions.map((r) => [r, []]));
+  for (const row of rows) {
+    const bucket = perRegion.get(row.region);
+    if (!bucket) continue; // result for an un-configured region; ignore
+    if (bucket.length < perRegionWindow) bucket.push(row.status);
+  }
+
+  const failingRegions = [];
+  const recoveringRegions = [];
+  for (const region of configuredRegions) {
+    const history = perRegion.get(region) || [];
+    if (history.length >= failureN && history.slice(0, failureN).every((s) => s !== 'success')) {
+      failingRegions.push(region);
+    }
+    if (history.length >= successM && history.slice(0, successM).every((s) => s === 'success')) {
+      recoveringRegions.push(region);
+    }
+  }
+
+  const [openRows] = await conn.query(
+    `SELECT * FROM incidents
+     WHERE organization_id = ? AND dedupe_key = ? AND status <> 'resolved' LIMIT 1`,
+    [organizationId, activeDedupeKey(monitorId)]
+  );
+  const openIncident = openRows[0];
+
+  if (failingRegions.length >= quorum) {
+    if (openIncident) {
+      await conn.query(
+        `UPDATE incidents
+         SET occurrence_count = occurrence_count + 1,
+             last_triggered_at = UTC_TIMESTAMP(3)
+         WHERE id = ?`,
+        [openIncident.id]
+      );
+      await recordEvent(conn, {
+        incidentId: openIncident.id,
+        organizationId,
+        eventType: 'failure_recorded',
+        message: `Failing regions: ${failingRegions.join(', ')}`,
+        metadata: { failingRegions, quorum },
+      });
+      return { action: 'incremented', incidentId: openIncident.id };
+    }
+
+    // Maintenance-window suppression.
+    const suppressed = await isMonitorSuppressed(
+      { organizationId, projectId: monitor.project_id, monitorId },
+      conn
+    );
+    if (suppressed) return { action: 'none' };
+
+    const publicId = generatePublicId();
+    const title =
+      failingRegions.length === regionCount
+        ? `${monitor.name} is failing in all regions`
+        : `${monitor.name} is failing in ${failingRegions.length}/${regionCount} regions`;
+    const [insert] = await conn.query(
+      `INSERT INTO incidents
+         (public_id, organization_id, project_id, monitor_id, dedupe_key, title,
+          severity, status, started_at, last_triggered_at, occurrence_count)
+       VALUES (?, ?, ?, ?, ?, ?, 'high', 'open', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), ?)`,
+      [
+        publicId,
+        organizationId,
+        monitor.project_id,
+        monitorId,
+        activeDedupeKey(monitorId),
+        title,
+        failureN,
+      ]
+    );
+    await recordEvent(conn, {
+      incidentId: insert.insertId,
+      organizationId,
+      eventType: 'incident_opened',
+      toStatus: 'open',
+      message: `Quorum failed: ${failingRegions.length}/${regionCount} regions (needed ${quorum})`,
+      metadata: { failingRegions, configuredRegions, quorum },
+    });
+    logger.warn('Quorum incident opened', {
+      monitorId,
+      failingRegions,
+      quorum,
+      regionCount,
+    });
+    return { action: 'opened', incidentId: insert.insertId };
+  }
+
+  // Resolution path: majority of regions are recovering AND no region is
+  // currently failing (prevents a flapping "half up / half down" state from
+  // bouncing the incident).
+  if (!openIncident) return { action: 'none' };
+  if (recoveringRegions.length >= quorum && failingRegions.length === 0) {
+    await conn.query(
+      `UPDATE incidents
+       SET status = 'resolved', resolved_at = UTC_TIMESTAMP(3), dedupe_key = ?
+       WHERE id = ?`,
+      [rotatedDedupeKey(monitorId), openIncident.id]
+    );
+    await recordEvent(conn, {
+      incidentId: openIncident.id,
+      organizationId,
+      eventType: 'incident_resolved',
+      fromStatus: openIncident.status,
+      toStatus: 'resolved',
+      message: `Quorum recovered: ${recoveringRegions.length}/${regionCount} regions`,
+      metadata: { recoveringRegions, configuredRegions, quorum },
+    });
+    return { action: 'resolved', incidentId: openIncident.id };
+  }
+
+  return { action: 'none' };
+}
+
+function parseRegionsJson(v) {
+  if (v == null) return null;
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'object') return v;
+  try {
+    const parsed = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (_e) {
+    return null;
+  }
 }
 
 module.exports = { evaluateAfterCheck, evaluateAfterFlowCheck, listInOrg, getInOrg };

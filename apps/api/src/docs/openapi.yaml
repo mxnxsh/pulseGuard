@@ -27,6 +27,7 @@ tags:
   - name: Members
   - name: ApiKeys
   - name: AuditLog
+  - name: PublicStatus
   - name: Health
 
 paths:
@@ -894,6 +895,47 @@ paths:
       summary: Revoke an API key (admin+, 204).
       security: [{ bearerAuth: [] }]
       responses: { '204': { description: Revoked. } }
+
+  # ---------------------------------------------------------------------------
+  # Phase 19 — Public status page (unauthenticated).
+  # ---------------------------------------------------------------------------
+  /status/{orgSlug}/{projectSlug}:
+    get:
+      tags: [PublicStatus]
+      summary: Public status for a project. Unauthenticated; cached 30s; rate-limited.
+      parameters:
+        - name: orgSlug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: projectSlug
+          in: path
+          required: true
+          schema: { type: string, description: 'Project name slugified (lowercased, hyphenated).' }
+      responses:
+        '200':
+          description: |
+            Status summary. Deliberately sparse — no URLs, HTTP codes, or
+            latency numbers — so a public link does not leak internal endpoint
+            shape.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  organization:
+                    type: object
+                    properties: { name: { type: string } }
+                  project:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      environment: { type: string }
+                  overall: { type: string, enum: [operational, degraded, major_outage] }
+                  monitors: { type: array }
+                  incidents: { type: array }
+                  maintenanceWindows: { type: array }
+        '404': { description: Unknown org or project slug. }
 
   /organizations/{orgId}/audit:
     parameters:

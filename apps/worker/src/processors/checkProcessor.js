@@ -1,6 +1,7 @@
 'use strict';
 
 const { db } = require('../../../api/src/db');
+const { env } = require('../../../api/src/config/env');
 const logger = require('../../../api/src/utils/logger');
 const { runCheck } = require('../services/httpChecker');
 const { persistResult } = require('../services/resultStore');
@@ -12,21 +13,27 @@ const { substituteSecrets, substituteHeaders } = require('../../../api/src/utils
 /**
  * Processes a single monitor-check job.
  *
- * Phase 15 pipeline:
- *   1. Load monitor + its assertions
- *   2. Load org's secrets map (decrypted, in-memory only)
- *   3. Substitute ${{secrets.NAME}} in headers + body — never persisted
- *   4. Run the SSRF-safe HTTP check with full capture
- *   5. Evaluate assertions against the captured response
- *   6. Downgrade status to 'failure' if any assertion failed (even when
- *      HTTP status was in the expected range)
- *   7. Persist the result + failed-assertion list
- *   8. Hand off to incident evaluation
- *
- * Job data: { monitorId, organizationId, checkId }
+ * Phase 19: if the job carries a `region` field, this worker only processes
+ * the job when `region === WORKER_REGION`. Mismatched regions let the job
+ * expire naturally; in a multi-region deployment each region's worker
+ * filters this way so all N regions converge on their own subset of jobs
+ * without coordination.
  */
 async function processCheckJob(job) {
-  const { monitorId, organizationId, checkId } = job.data;
+  const { monitorId, organizationId, checkId, region: jobRegion } = job.data;
+
+  // Phase 19 — region fan-out. A job with a specific region is bound to that
+  // region's worker; a job without a region runs on any worker and takes
+  // this worker's WORKER_REGION as its tag.
+  const effectiveRegion = jobRegion || env.WORKER_REGION;
+  if (jobRegion && jobRegion !== env.WORKER_REGION) {
+    logger.debug('Check job for a different region; skipping', {
+      checkId,
+      jobRegion,
+      workerRegion: env.WORKER_REGION,
+    });
+    return { skipped: 'wrong_region' };
+  }
 
   const [monitorRows] = await db.query(
     `SELECT id, organization_id, target_url, method, timeout_ms,
@@ -54,9 +61,6 @@ async function processCheckJob(job) {
     [monitorId]
   );
 
-  // Resolve secrets just-in-time and only for this org. Plain values never
-  // leave this function's stack — they're not logged, not persisted, and
-  // not re-sent as part of the result.
   const effectiveOrgId = organizationId ?? monitor.organization_id;
   const secrets = await loadOrgSecretsPlain(effectiveOrgId);
 
@@ -73,9 +77,6 @@ async function processCheckJob(job) {
     requestBody: body,
   });
 
-  // Phase 15: assertions are a second gate. Even if HTTP status is "healthy",
-  // a failing assertion (e.g. response body missing an expected field) means
-  // the check is a failure.
   const failedAssertions = evaluateAssertions(result, assertionRows);
   if (failedAssertions.length > 0 && result.status === 'success') {
     result.status = 'failure';
@@ -86,12 +87,11 @@ async function processCheckJob(job) {
     organizationId: effectiveOrgId,
     monitorId: monitor.id,
     checkId,
+    region: effectiveRegion,
     result,
     failedAssertions,
   });
 
-  // Only evaluate incidents when a new result was persisted — a duplicate
-  // retry must not double-count toward the failure/recovery thresholds.
   if (inserted) {
     try {
       await evaluateAfterCheck({ monitorId: monitor.id, organizationId: effectiveOrgId });
@@ -107,6 +107,7 @@ async function processCheckJob(job) {
   logger.info('Check completed', {
     monitorId: monitor.id,
     checkId,
+    region: effectiveRegion,
     status: result.status,
     httpStatus: result.httpStatus,
     latencyMs: result.latencyMs,

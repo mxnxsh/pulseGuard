@@ -23,6 +23,7 @@ function toPublicMonitor(row, assertions = []) {
     status: row.status,
     requestHeaders: row.request_headers ?? null,
     requestBody: row.request_body ?? null,
+    regions: parseRegions(row.regions),
     assertions: assertions.map((a) => ({
       id: a.id,
       type: a.type,
@@ -35,6 +36,39 @@ function toPublicMonitor(row, assertions = []) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function parseRegions(v) {
+  if (v == null) return null;
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'object') return v;
+  try {
+    return JSON.parse(v);
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Validates `regions` against the installation-configured region list. Returns
+ * the sanitized array (de-duplicated, preserving order) or null when the input
+ * was empty/null. Throws a 400 when an unknown region is referenced.
+ */
+function validateRegions(regions) {
+  if (regions == null) return null;
+  if (!Array.isArray(regions) || regions.length === 0) return null;
+  const available = new Set(env.AVAILABLE_REGIONS);
+  const dedup = [];
+  for (const r of regions) {
+    if (!available.has(r)) {
+      throw ApiError.badRequest(
+        `Unknown region "${r}". Available: ${env.AVAILABLE_REGIONS.join(', ')}`,
+        { code: 'UNKNOWN_REGION' }
+      );
+    }
+    if (!dedup.includes(r)) dedup.push(r);
+  }
+  return dedup;
 }
 
 async function loadAssertionsForMonitor(monitorId) {
@@ -142,6 +176,7 @@ async function create(organizationId, projectPublicId, input) {
   }
 
   await validateTarget(input.url);
+  const regions = validateRegions(input.regions);
 
   const publicId = generatePublicId();
   await withTransaction(async (conn) => {
@@ -149,8 +184,8 @@ async function create(organizationId, projectPublicId, input) {
       `INSERT INTO monitors
          (public_id, organization_id, project_id, name, target_url, method,
           interval_seconds, timeout_ms, expected_status_min, expected_status_max,
-          request_headers, request_body, status, next_run_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', UTC_TIMESTAMP(3))`,
+          request_headers, request_body, regions, status, next_run_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', UTC_TIMESTAMP(3))`,
       [
         publicId,
         organizationId,
@@ -164,6 +199,7 @@ async function create(organizationId, projectPublicId, input) {
         input.expectedStatusMax,
         input.requestHeaders ? JSON.stringify(input.requestHeaders) : null,
         input.requestBody ?? null,
+        regions ? JSON.stringify(regions) : null,
       ]
     );
     if (input.assertions && input.assertions.length > 0) {
@@ -187,6 +223,10 @@ async function update(organizationId, projectPublicId, monitorPublicId, input) {
     await validateTarget(input.url);
   }
 
+  // Regions: null/undefined = unchanged; array = replace wholesale.
+  const regionsForUpdate =
+    input.regions === undefined ? undefined : validateRegions(input.regions);
+
   // Cross-field guard when only one bound is supplied.
   const nextMin = input.expectedStatusMin ?? monitor.expected_status_min;
   const nextMax = input.expectedStatusMax ?? monitor.expected_status_max;
@@ -205,6 +245,23 @@ async function update(organizationId, projectPublicId, monitorPublicId, input) {
     : '';
 
   await withTransaction(async (conn) => {
+    // Regions column: when the caller explicitly passed `regions`, we build a
+    // literal JSON value; otherwise leave the column untouched via COALESCE.
+    const regionsParam =
+      regionsForUpdate === undefined
+        ? null
+        : regionsForUpdate === null
+          ? null
+          : JSON.stringify(regionsForUpdate);
+    const regionsColumn =
+      regionsForUpdate === undefined
+        ? 'regions'
+        : regionsForUpdate === null
+          ? 'NULL'
+          : '?';
+    const regionsParams =
+      regionsForUpdate !== undefined && regionsForUpdate !== null ? [regionsParam] : [];
+
     await conn.query(
       `UPDATE monitors SET
          name = COALESCE(?, name),
@@ -215,7 +272,8 @@ async function update(organizationId, projectPublicId, monitorPublicId, input) {
          expected_status_min = COALESCE(?, expected_status_min),
          expected_status_max = COALESCE(?, expected_status_max),
          request_headers = COALESCE(?, request_headers),
-         request_body = COALESCE(?, request_body)
+         request_body = COALESCE(?, request_body),
+         regions = ${regionsColumn}
          ${reArmSql}
        WHERE id = ?`,
       [
@@ -228,6 +286,7 @@ async function update(organizationId, projectPublicId, monitorPublicId, input) {
         input.expectedStatusMax ?? null,
         input.requestHeaders !== undefined ? JSON.stringify(input.requestHeaders) : null,
         input.requestBody ?? null,
+        ...regionsParams,
         monitor.id,
       ]
     );

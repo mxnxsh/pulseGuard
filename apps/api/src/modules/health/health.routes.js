@@ -33,11 +33,23 @@ router.get('/ready', async (_req, res) => {
   }
 
   // Redis is only a readiness dependency when the queue is enabled.
+  let queueDepth = null;
+  let backpressure = false;
   if (env.QUEUE_ENABLED) {
     const redisOk = await pingRedis();
     checks.redis = redisOk ? 'ok' : 'unavailable';
     if (!redisOk) {
       healthy = false;
+    }
+    // Phase 19 — surface queue depth + backpressure flag so the UI can show
+    // a banner and monitoring systems can alert on sustained saturation.
+    try {
+      // eslint-disable-next-line global-require
+      const { getQueueDepth } = require('../../queues/checkQueue');
+      queueDepth = await getQueueDepth();
+      backpressure = queueDepth >= env.QUEUE_BACKPRESSURE_THRESHOLD;
+    } catch (_e) {
+      // Non-fatal — readiness doesn't fail on queue depth probing.
     }
   }
 
@@ -45,6 +57,15 @@ router.get('/ready', async (_req, res) => {
     status: healthy ? 'ok' : 'degraded',
     uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     checks,
+    queue:
+      env.QUEUE_ENABLED
+        ? {
+            depth: queueDepth,
+            threshold: env.QUEUE_BACKPRESSURE_THRESHOLD,
+            backpressure,
+          }
+        : null,
+    region: env.WORKER_REGION,
   });
 });
 

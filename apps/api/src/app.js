@@ -14,6 +14,7 @@ const healthRoutes = require('./modules/health/health.routes');
 const authRoutes = require('./modules/auth/auth.routes');
 const userRoutes = require('./modules/users/users.routes');
 const organizationRoutes = require('./modules/organizations/organizations.routes');
+const statusRoutes = require('./modules/status/status.routes');
 const docsRoutes = require('./modules/docs/docs.routes');
 
 /**
@@ -59,13 +60,17 @@ function createApp() {
 
   app.use(httpLogger());
 
-  // Baseline rate limiting across the API.
+  // Baseline rate limiting across the API. Phase 19: Redis-backed store when
+  // available so multiple API instances share state.
+  // eslint-disable-next-line global-require
+  const { buildStore } = require('./middleware/rateLimiterStore');
   app.use(
     rateLimit({
       windowMs: env.RATE_LIMIT_WINDOW_MS,
       max: env.RATE_LIMIT_MAX,
       standardHeaders: true,
       legacyHeaders: false,
+      store: buildStore({ prefix: 'base' }),
     })
   );
 
@@ -74,6 +79,8 @@ function createApp() {
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/users', userRoutes);
   app.use('/api/v1/organizations', organizationRoutes);
+  // Phase 19 — public (unauthenticated) status pages.
+  app.use('/api/v1/status', statusRoutes);
   app.use('/api/v1', docsRoutes);
 
   // 404 + centralized error handling last.

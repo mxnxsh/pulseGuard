@@ -104,6 +104,18 @@ const assertionSchema = z
     { message: 'in_range expects "min,max" numeric pair', path: ['expected'] }
   );
 
+// Phase 19 — regions. Each entry must be a known region name (letters + digits
+// + dash). The service additionally validates that each is in AVAILABLE_REGIONS
+// so a tenant can't fabricate a region name that no worker is actually running.
+const regionNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, 'region must match [A-Za-z0-9_-]');
+
+const regionsSchema = z.array(regionNameSchema).min(1).max(8).optional().nullable();
+
 const createMonitorSchema = z
   .object({
     name: z.string().trim().min(1, 'Monitor name is required').max(160),
@@ -115,6 +127,7 @@ const createMonitorSchema = z
     expectedStatusMax: statusCode.default(299),
     requestHeaders: headersSchema,
     requestBody: requestBodySchema,
+    regions: regionsSchema,
     assertions: z.array(assertionSchema).max(20).optional(),
   })
   .refine((d) => d.expectedStatusMin <= d.expectedStatusMax, {
@@ -133,6 +146,7 @@ const updateMonitorSchema = z
     expectedStatusMax: statusCode.optional(),
     requestHeaders: headersSchema,
     requestBody: requestBodySchema,
+    regions: regionsSchema,
     // `assertions: null` means "no change"; `[]` means "clear all"; array means "replace".
     assertions: z.array(assertionSchema).max(20).optional().nullable(),
   })

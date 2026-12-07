@@ -132,6 +132,30 @@ const envSchema = z.object({
 
   // Trust the X-Forwarded-* headers when running behind a reverse proxy.
   TRUST_PROXY: booleanFromString.default('false'),
+
+  // Phase 19 — Scale & Observability.
+  // Region tag the worker writes into every check result it produces. In a
+  // multi-region deployment, each worker instance sets a distinct value.
+  WORKER_REGION: z.string().trim().min(1).max(64).default('default'),
+  // Comma-separated list of ALL regions this installation supports. The
+  // scheduler enqueues one job per region when a monitor opts into regions.
+  // Empty = single-region (uses WORKER_REGION value for the only region).
+  AVAILABLE_REGIONS: z
+    .string()
+    .default('default')
+    .transform((s) =>
+      s
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+    ),
+  // Queue-depth threshold above which the scheduler halves its batch size and
+  // the /health/ready endpoint reports backpressure=true.
+  QUEUE_BACKPRESSURE_THRESHOLD: z.coerce.number().int().positive().default(10_000),
+  // How many hours of raw check results to summarise into hourly rollups per
+  // invocation of `npm run maintenance:rollup`. Keep bounded so a crashed
+  // rollup job doesn't run forever on first execution.
+  ROLLUP_MAX_HOURS_PER_RUN: z.coerce.number().int().min(1).max(24 * 30).default(24 * 7),
 });
 
 /**

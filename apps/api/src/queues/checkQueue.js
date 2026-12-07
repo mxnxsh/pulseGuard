@@ -57,6 +57,17 @@ async function enqueueCheck(payload) {
 }
 
 /**
+ * Returns a live snapshot of the queue depth. Used by the health endpoint and
+ * the scheduler for backpressure decisions. Returns 0 when the queue is off.
+ */
+async function getQueueDepth() {
+  const q = getCheckQueue();
+  if (!q) return 0;
+  const counts = await q.getJobCounts('waiting', 'active', 'delayed', 'prioritized');
+  return Object.values(counts).reduce((a, b) => a + b, 0);
+}
+
+/**
  * Closes the queue if open.
  * @returns {Promise<void>}
  */
@@ -67,4 +78,4 @@ async function closeCheckQueue() {
   }
 }
 
-module.exports = { getCheckQueue, enqueueCheck, closeCheckQueue };
+module.exports = { getCheckQueue, enqueueCheck, closeCheckQueue, getQueueDepth };
