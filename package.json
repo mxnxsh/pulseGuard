@@ -20,6 +20,7 @@
     "db:seed:demo": "node database/seed-demo.js",
     "maintenance:prune": "node scripts/prune.js",
     "maintenance:rollup": "node scripts/rollup.js",
+    "maintenance:anomaly-scan": "node scripts/anomaly-scan.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",

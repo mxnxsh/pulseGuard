@@ -156,6 +156,15 @@ const envSchema = z.object({
   // invocation of `npm run maintenance:rollup`. Keep bounded so a crashed
   // rollup job doesn't run forever on first execution.
   ROLLUP_MAX_HOURS_PER_RUN: z.coerce.number().int().min(1).max(24 * 30).default(24 * 7),
+
+  // Phase 20 — Intelligence.
+  // k in current_hour.p95 > baseline_median + k * MAD * 1.4826. Lower = more
+  // sensitive (more alerts); higher = fewer. 3 is a conservative default.
+  ANOMALY_THRESHOLD_K: z.coerce.number().positive().max(10).default(3),
+  // AI provider for root-cause suggestions. 'stub' is a heuristic-only
+  // deterministic provider that works with no external API. 'openai' is
+  // reserved for a future integration (env rejected until implemented).
+  AI_PROVIDER: z.enum(['stub', 'none']).default('stub'),
 });
 
 /**

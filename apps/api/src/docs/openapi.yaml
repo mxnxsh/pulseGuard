@@ -28,6 +28,7 @@ tags:
   - name: ApiKeys
   - name: AuditLog
   - name: PublicStatus
+  - name: Intelligence
   - name: Health
 
 paths:
@@ -895,6 +896,31 @@ paths:
       summary: Revoke an API key (admin+, 204).
       security: [{ bearerAuth: [] }]
       responses: { '204': { description: Revoked. } }
+
+  # ---------------------------------------------------------------------------
+  # Phase 20 — Intelligence.
+  # ---------------------------------------------------------------------------
+  /organizations/{orgId}/incidents/{incidentId}/postmortem.md:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: incidentId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Intelligence]
+      summary: Download a filled markdown postmortem for a resolved incident.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Markdown document with template prompts for manual sections.
+          content:
+            text/markdown:
+              schema: { type: string }
+        '400':
+          description: Incident is not resolved (code `INCIDENT_NOT_RESOLVED`).
+        '404':
+          description: Incident not found or not in this org.
 
   # ---------------------------------------------------------------------------
   # Phase 19 — Public status page (unauthenticated).

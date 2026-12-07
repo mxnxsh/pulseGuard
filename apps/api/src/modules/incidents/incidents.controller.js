@@ -1,6 +1,7 @@
 'use strict';
 
 const service = require('./incidents.service');
+const postmortem = require('../intelligence/postmortem.service');
 const { parsePagination } = require('../../utils/pagination');
 const { listIncidentsQuerySchema } = require('./incidents.validation');
 
@@ -16,4 +17,17 @@ async function get(req, res) {
   res.status(200).json({ incident });
 }
 
-module.exports = { list, get };
+async function getPostmortem(req, res) {
+  const markdown = await postmortem.renderMarkdown(
+    req.membership.organizationId,
+    req.params.incidentId
+  );
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="postmortem-${req.params.incidentId}.md"`
+  );
+  res.status(200).send(markdown);
+}
+
+module.exports = { list, get, getPostmortem };

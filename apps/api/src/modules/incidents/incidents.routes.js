@@ -10,5 +10,6 @@ const router = express.Router({ mergeParams: true });
 
 router.get('/', asyncHandler(controller.list));
 router.get('/:incidentId', asyncHandler(controller.get));
+router.get('/:incidentId/postmortem.md', asyncHandler(controller.getPostmortem));
 
 module.exports = router;

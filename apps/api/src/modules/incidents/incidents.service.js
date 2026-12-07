@@ -8,6 +8,8 @@ const { generatePublicId } = require('../../utils/ids');
 const { paginated } = require('../../utils/pagination');
 const { enqueueForIncident } = require('../notifications/notifications.service');
 const { isMonitorSuppressed } = require('../operations/maintenanceWindows.service');
+const { tryLinkToParent } = require('../intelligence/grouping.service');
+const { ensureAnalysis } = require('../intelligence/ai.service');
 
 /**
  * Deterministic dedupe key for a monitor's down-state incidents. The UNIQUE
@@ -37,6 +39,8 @@ function toPublicIncident(row) {
     status: row.status,
     severity: row.severity,
     cause: row.cause ?? null,
+    parentIncidentId: row.parent_incident_public_id ?? null,
+    childCount: row.child_count ?? 0,
     startedAt: row.started_at,
     lastTriggeredAt: row.last_triggered_at,
     resolvedAt: row.resolved_at,
@@ -178,6 +182,8 @@ async function evaluateAfterCheck({ monitorId, organizationId }) {
 
       // Open a new incident. UNIQUE (org, dedupe_key, status) prevents
       // concurrent duplicates; the FOR UPDATE above already serialized us.
+      // Phase 20: try to link into a parent group if a sibling incident
+      // opened in the same project within RELATED_WINDOW_MINUTES.
       const publicId = generatePublicId();
       const title = `${monitor.name} is failing`;
       const [insert] = await conn.query(
@@ -195,12 +201,19 @@ async function evaluateAfterCheck({ monitorId, organizationId }) {
           failureN,
         ]
       );
+      // Phase 20 — attempt to group this incident under a recent sibling.
+      const parentId = await tryLinkToParent(conn, {
+        id: insert.insertId,
+        organization_id: organizationId,
+        project_id: monitor.project_id,
+      });
       await recordEvent(conn, {
         incidentId: insert.insertId,
         organizationId,
         eventType: 'incident_opened',
         toStatus: 'open',
         message: `Opened after ${failureN} consecutive failures`,
+        metadata: parentId ? { parentIncidentId: parentId } : undefined,
       });
       logger.warn('Incident opened', { monitorId, incidentId: insert.insertId, publicId });
       return { action: 'opened', incidentId: insert.insertId };
@@ -254,6 +267,17 @@ async function evaluateAfterCheck({ monitorId, organizationId }) {
         message: error.message,
       });
     }
+    // Phase 20 — attach an AI root-cause suggestion when the incident
+    // opens. Runs async relative to the incident commit; failures are
+    // isolated so a bad provider can't block incident creation.
+    if (result.action === 'opened') {
+      ensureAnalysis(result.incidentId).catch((error) => {
+        logger.warn('AI analysis failed', {
+          incidentId: result.incidentId,
+          message: error.message,
+        });
+      });
+    }
   }
 
   return result;
@@ -296,10 +320,13 @@ async function listInOrg(organizationId, pagination, filters = {}) {
   const total = countRows[0].total;
 
   const [rows] = await db.query(
-    `SELECT i.*, m.public_id AS monitor_public_id, p.public_id AS project_public_id
+    `SELECT i.*, m.public_id AS monitor_public_id, p.public_id AS project_public_id,
+            parent.public_id AS parent_incident_public_id,
+            (SELECT COUNT(*) FROM incidents c WHERE c.parent_incident_id = i.id) AS child_count
      FROM incidents i
      LEFT JOIN monitors m ON m.id = i.monitor_id
      LEFT JOIN projects p ON p.id = i.project_id
+     LEFT JOIN incidents parent ON parent.id = i.parent_incident_id
      WHERE ${whereSql}
      ORDER BY i.last_triggered_at DESC, i.id DESC
      LIMIT ? OFFSET ?`,
@@ -314,10 +341,13 @@ async function listInOrg(organizationId, pagination, filters = {}) {
  */
 async function getInOrg(organizationId, incidentPublicId) {
   const [rows] = await db.query(
-    `SELECT i.*, m.public_id AS monitor_public_id, p.public_id AS project_public_id
+    `SELECT i.*, m.public_id AS monitor_public_id, p.public_id AS project_public_id,
+            parent.public_id AS parent_incident_public_id,
+            (SELECT COUNT(*) FROM incidents c WHERE c.parent_incident_id = i.id) AS child_count
      FROM incidents i
      LEFT JOIN monitors m ON m.id = i.monitor_id
      LEFT JOIN projects p ON p.id = i.project_id
+     LEFT JOIN incidents parent ON parent.id = i.parent_incident_id
      WHERE i.public_id = ? AND i.organization_id = ?
      LIMIT 1`,
     [incidentPublicId, organizationId]
@@ -333,6 +363,20 @@ async function getInOrg(organizationId, incidentPublicId) {
      ORDER BY id ASC`,
     [incident.id]
   );
+
+  // Phase 20 — attach children (one level deep) and the latest AI analysis.
+  const [children] = await db.query(
+    `SELECT i.public_id, i.title, i.status, i.started_at, i.resolved_at,
+            m.public_id AS monitor_public_id
+     FROM incidents i
+     LEFT JOIN monitors m ON m.id = i.monitor_id
+     WHERE i.parent_incident_id = ?
+     ORDER BY i.id ASC`,
+    [incident.id]
+  );
+  const { getLatestForIncident } = require('../intelligence/ai.service');
+  const aiAnalysis = await getLatestForIncident(incident.id);
+
   return {
     ...toPublicIncident(incident),
     events: events.map((e) => ({
@@ -343,6 +387,15 @@ async function getInOrg(organizationId, incidentPublicId) {
       metadata: e.metadata,
       createdAt: e.created_at,
     })),
+    children: children.map((c) => ({
+      id: c.public_id,
+      title: c.title,
+      status: c.status,
+      startedAt: c.started_at,
+      resolvedAt: c.resolved_at,
+      monitorId: c.monitor_public_id,
+    })),
+    aiAnalysis,
   };
 }
 
